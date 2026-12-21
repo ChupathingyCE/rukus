@@ -31,6 +31,11 @@ else()
 	# (no exceptions or run-time types, as Jolt builds; no fused multiply-add,
 	# so a step's results match from one compiler to the next)
 	target_compile_options(rukus PRIVATE -fno-rtti -fno-exceptions -ffp-contract=off)
+	# (a 32-bit x86 build: Jolt needs SSE2, and its floating point the SSE
+	# unit's, not the x87's, as the 64-bit builds have it)
+	if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86|AMD64|amd64|i.86")
+		target_compile_options(rukus PRIVATE -msse2 -mfpmath=sse)
+	endif()
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(rukus PUBLIC Threads::Threads)
