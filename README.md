@@ -4,7 +4,7 @@ Rukus is Chupathingy's physics module: rigid bodies, constraints, vehicle
 hulls and ragdolls for every game the engine plays. It's an open
 re-creation of the physics behavior those games shipped with, so things
 tip, roll, sway and fall the way players remember (glitches included: see
-`docs/glitches.md`).
+`Docs/glitches.md`).
 
 Status: early. The engine is Jolt Physics with a C interface on top; the
 games' own behavior is being built on it.
@@ -68,7 +68,7 @@ and bounce rules go.
 3. Rigid bodies from object data: barrels and crates that tip and roll.
 4. Constraints: hinged and sprung parts (platforms that sway).
 5. Vehicle hulls and ragdolls for every title, with each title's tuning.
-6. The glitch list (`docs/glitches.md`) as tests.
+6. The glitch list (`Docs/glitches.md`) as tests.
 
 ## License
 
