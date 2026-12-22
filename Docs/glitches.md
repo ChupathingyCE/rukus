@@ -6,10 +6,17 @@ were, not fix them. Each entry below is meant to become a test: a set-up
 (map, spot, what the player or object does) and a pass condition, run
 against the game on Rukus.
 
-Status of everything here: **listed only**. Nothing is implemented or
-tested yet. Spots and timings marked *to measure* still have to be taken
-from the original game (watched and measured on the retail or MCC build,
-never from proprietary engine code).
+Each entry has a status:
+
+- **listed**: known, no test yet;
+- **test, not reproduced**: a test sets it up and measures what Rukus does
+  today, and Rukus does not do it yet;
+- **test, passes**: Rukus does it, and a test holds it there.
+
+Numbers marked *to measure* still have to be taken from the original game
+(watched and measured on the Xbox game or the Master Chief Collection, never
+from proprietary engine code). What the games' own code and files say about
+each is in the behavior page of the title ([Halo 2](BEHAVIOR-H2.md)).
 
 Where a glitch is not physics (input timing, weapon state), it belongs to
 the title's own game code with its retail timing, not to Rukus. Those are
@@ -21,26 +28,119 @@ listed too, so the list is complete, and marked **game code**.
    position, facing, speed, inputs per tick).
 2. Measure the result there (launch speed or height, where the player or
    object ends up, how often it works).
-3. Write the test: replay the same set-up on Rukus (tick by tick, the
-   game's 30 Hz) and compare with the measured result, within a tolerance
-   noted in the entry.
-4. Mark the entry *tested* and link the test.
+3. Write the test at the smallest size that shows it: in Rukus alone where
+   the shapes and numbers are enough (`tests/h2_glitches.c`), in the game on
+   Rukus where the level is needed.
+4. Compare with the measured result, within a tolerance noted in the entry.
 
 ## Halo 2
 
-| # | Glitch | Kind | What players see | Test set-up | Pass when |
-|---|--------|------|------------------|-------------|-----------|
-| H2-1 | Super bounce | Rukus | Walking or jumping onto certain seams and edges of the level throws the player far up into the air. Works at known spots on many maps (Lockout, Ascension, Zanzibar, campaign levels). | Each known spot: *to measure*. The player's collision shape against the level's seam, as the original game builds both. | The player is launched from the same spots, about as high (*to measure*), and not from ordinary ground. |
-| H2-2 | Crouch and seam launches (smaller bounces) | Rukus | Small, inconsistent launches when crouching or landing on some edges. | *to measure* | Same spots launch; flat ground does not. |
-| H2-3 | Grenade jump | Rukus | A grenade under or beside the player pushes them up and away, used to reach high spots. | Frag and plasma at set distances under a standing and a jumping player. | Height and distance within *to measure* of the original. |
-| H2-4 | Vehicle launches from explosions | Rukus | Grenades and rockets flip and throw vehicles (Warthog, Ghost, Banshee) and their drivers. | Each vehicle, a frag and a rocket at set points around it. | The vehicle turns over and travels about as far as in the original. |
-| H2-5 | Props pushed and stood on | Rukus | Barrels, crates and batteries tip, roll and slide when shot, meleed or run into; a player can stand on and ride them. | Lockout barrels, Midship and campaign crates: a shot, a melee, a walk into each. | They move the same way (direction, about the same distance) and come to rest. |
-| H2-6 | Midship platform jiggle | Rukus | The hanging platform sways when hit or jumped on. | Grenade and jump on the platform. | It sways and settles within *to measure* of the original. |
-| H2-7 | Ghost and Banshee boosting off geometry | Rukus | Boosting into rocks and ramps launches the vehicle. | *to measure* | Same launches at the same spots. |
-| H2-8 | Sword flying | game code | A sword lunge at the right moment carries the player across the map or up into the air. | The lunge's own timing and target rules, from the game. | Happens with the original inputs. |
-| H2-9 | BXR, BXB, double shot, double melee | game code | Button combinations cancel a melee or a reload into a quicker kill. | Inputs per tick, from the original. | Same results with the same inputs. |
-| H2-10 | Quick camo | game code | A combination that keeps the player invisible while firing. | Inputs per tick, from the original. | Same result with the same inputs. |
-| H2-11 | Super jumps (campaign) | to sort | Known jumps far past normal height at certain spots. | Each known spot: *to measure*; first decide whether physics or game code causes it. | Same spots, same height. |
+Tests in Rukus alone are in `tests/h2_glitches.c` (run by `ctest`, name
+`h2_glitches`); it prints one line per measurement. Lengths below are in
+the game's world units.
+
+### H2-1 Super bounce
+
+- **Kind:** Rukus. **Status:** test, not reproduced.
+- **What players see:** after a set-up (crouch-walk under a low edge and let
+  go of crouch there), landing from a height on a seam between two of the
+  level's polygons throws the player far up. Xbox game only: the later PC
+  version and the Master Chief Collection do not do it.
+- **Known spots to start with** (from players' guides; positions *to
+  measure*): Lockout, beside the door of the battle rifle tower, and by the
+  hatch near the sniper tower; Ascension, the large tower; then Beaver
+  Creek, Zanzibar, Relic.
+- **Test now:** the standing player's pill (radius 0.175, 0.725 tall,
+  125 kg, no friction) on a seam between two slabs, flat and ridged:
+  started 0 to 0.2 inside the level, and landing at 2, 4 and 8 a second.
+  Measured: how far it rises above where it stands.
+- **Rukus today:** it never rises above where it stands. An overlap is
+  corrected by moving the body, which adds no speed, so nothing is thrown;
+  started 0.2 inside a flat seam it stays stuck there (each slab's nearest
+  way out is through the seam).
+- **Holds either way (checked):** standing on a seam throws nobody; a plain
+  landing does not bounce; the same run twice gives the same numbers.
+- **Pass when:** with the set-up, the player leaves the spot at the speed
+  measured on the Xbox game (*to measure*; far above a jump's 1.086 apex),
+  from each known spot, and not from ordinary ground.
+- **Needed first:** how fast the original pushes an overlapping body out,
+  by depth (BEHAVIOR-H2, section 4); the level as separate polygons with
+  real seams; the player as a body in the world.
+
+### H2-2 Crouch and seam launches (smaller bounces)
+
+- **Kind:** Rukus. **Status:** test, not reproduced (the same test as H2-1,
+  its small depths).
+- **What players see:** small, inconsistent hops when crouching or landing
+  on some edges.
+- **Pass when:** the same seams hop (*to measure*); flat ground does not.
+
+### H2-3 Grenade jump
+
+- **Kind:** Rukus and game code. **Status:** listed.
+- **What players see:** a grenade under the player throws them up and away.
+- **Test:** a frag and a plasma grenade at 0, 0.25 and 0.5 from a standing
+  and a jumping player; the game's rule is a change of velocity of the
+  blast's push, halved for a living player, lifted by 0.15.
+- **Pass when:** the apex is within *to measure* of the original.
+
+### H2-4 Vehicle launches from explosions
+
+- **Kind:** Rukus. **Status:** listed.
+- **Test:** Warthog (3794 kg) and Ghost (907 kg), a frag and a rocket at
+  set points around the hull; read the hull's speed and spin on the next
+  tick, and where it lands.
+- **Pass when:** it turns over and travels as far as in the original (*to
+  measure*).
+
+### H2-5 Props pushed, tipped and rolled
+
+- **Kind:** Rukus. **Status:** test, passes (in Rukus alone; the distances
+  against the original are *to measure*).
+- **Test now:** a 55 gallon drum (16-sided, radius 0.139, 0.45 tall,
+  186.1 kg, friction 0.9) struck at its top edge by a frag's push (4.5 a
+  second); a packing crate (0.45 a side, 592.3 kg) struck through its
+  middle (3.375 a second).
+- **Rukus today:** the drum tips, rolls 12.7 on its side and sleeps after
+  246 ticks; the crate slides 1.42 upright and sleeps after 39.
+- **Pass when (checked):** the drum ends on its side, on the ground,
+  asleep; the crate stays upright, slides between 0.3 and 3 and sleeps;
+  both sleep untouched.
+- **In the game:** the same on Lockout's and Zanzibar's props, by the
+  game's own props test.
+
+### H2-6 Midship platform jiggle
+
+- **Kind:** Rukus and game code (the holding volume's law is the game's).
+  **Status:** test in the game, passes.
+- **Test now:** a frag under the platform at a set tick.
+- **Today:** it dips 0.03, swings 0.04 above its place, comes back level
+  to its placed height and sleeps after about 130 ticks.
+- **Pass when:** the time of a swing and the ticks to rest are within *to
+  measure* of the original.
+
+### H2-7 Ghost and Banshee boosting off geometry
+
+- **Kind:** Rukus. **Status:** listed. Spots *to measure*.
+
+### H2-8 Sword flying
+
+- **Kind:** game code. **Status:** listed. The lunge's own timing and
+  target rules, from the game; happens with the original inputs.
+
+### H2-9 BXR, BXB, double shot, double melee
+
+- **Kind:** game code. **Status:** listed. Inputs per tick, from the
+  original; the same results with the same inputs.
+
+### H2-10 Quick camo
+
+- **Kind:** game code. **Status:** listed.
+
+### H2-11 Super jumps (campaign)
+
+- **Kind:** to sort. **Status:** listed. Each known spot *to measure*;
+  first decide whether physics or game code causes it.
 
 ## Later titles
 
