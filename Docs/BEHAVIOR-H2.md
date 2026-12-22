@@ -483,6 +483,145 @@ game's side:
 Until these are measured Rukus uses its own solver's defaults, and each
 title's numbers go in that title's profile when they are known.
 
+### 4.1 The bench
+
+The Xbox game, run in [xemu](https://xemu.app) from your own disc, watched
+from outside with a debugger. Nothing in the game is changed on disk, and
+the physics library is treated as a closed box: values are found by what
+they hold, read each tick, and sometimes written. Its code is not read.
+
+- **Game:** the NTSC disc, first with no title update (the bounce is in
+  every Xbox version). Write the game's version and xemu's version at the
+  top of every result file.
+- **Start xemu** with its debugger open, on this machine only: `xemu -s`
+  (xemu takes QEMU's options; `-s` is the GDB server on port 1234). Add
+  `-monitor stdio` for QEMU's monitor in the terminal.
+- **Snapshots:** every run starts from a saved state (xemu's snapshots, or
+  `savevm name` / `loadvm name` on the monitor), so a run can be repeated
+  and compared tick for tick. One snapshot per starting point below.
+- **One sample a tick:** the game runs 30 ticks a second. Put a write
+  watchpoint on the game's tick counter (`watch *(int *)ADDRESS` in GDB);
+  each time it stops, read the values and continue. A small GDB Python
+  script does this and writes one CSV line a tick. Reading on a timer
+  instead gives torn and doubled samples; do not.
+- **Results:** one CSV per run in `Docs/measurements/h2/`, named
+  `<run>-<map>-<n>.csv`, the columns given for each run below, lengths in
+  world units, speeds in world units a second (the game stores a tick's
+  worth: times 30). The addresses found stay in the bench's own notes, not
+  in this repository.
+
+### 4.2 Finding the values
+
+All by the values themselves, with the game stopped. To search, write a
+range of the game's memory to a file: `dump binary memory FILE START END`
+in GDB, or `memsave` on the monitor.
+
+1. **The tick counter:** a 32-bit count that goes up by 30 a second in a
+   game and stands still while the game is paused from its menu. Three
+   saves a second apart leave few candidates; the watchpoint confirms it
+   (one stop a tick, never two).
+2. **The object table and the players table:** the game keeps its tables
+   as named arrays, each under a header that starts with its name as text
+   (`object`, `players`) and carries the element size, the count, and a
+   pointer to the first element. Search for the names.
+3. **The player's object:** the player's entry in the players table holds
+   the handle of its unit; the object table's entry for that handle points
+   at the object. In it, find the **position** (three floats that match
+   where the player stands: walk to a wall along one axis and see one
+   change) and the **velocity** beside it (zero at rest; the third goes to
+   the jump speed on the tick of a jump and falls by gravity / 30 each
+   tick after).
+4. **In the air or not, and the crouch:** one byte or bit in the same
+   object that changes on the tick of a jump and back on landing, and a
+   float that runs 0 to 1 as the crouch goes down. Find each with two
+   saves that differ only in that.
+5. **The body's own copy:** a moving object's position is held a second
+   time by the physics library, in metres or world units (check which) at
+   the body's centre of mass. Search for the object's position plus the
+   offset to its centre of mass; the copy that keeps changing on the same
+   ticks is it, with the turn (four floats of length 1) and the two
+   velocities near it. A written position must be written to both copies.
+6. **A prop:** the same, from the object table: pick the object whose
+   position matches the prop walked up to.
+
+Check each address across a level reload before trusting it: the tables
+are made at the same place every time, the objects inside them are not.
+
+### 4.3 The runs
+
+Depths are 0.01, 0.02, 0.05, 0.1, 0.2 and 0.3 wu unless a run says
+otherwise. Every run three times from its snapshot; if the three differ,
+note it and run ten.
+
+**A. A prop pushed out of the floor.** A small loose crate or drum at rest
+in the middle of a large flat polygon, far from any seam. Stop; lower the
+written height by the depth (both copies), zero both velocities; continue
+for 60 ticks. Columns: `tick, z, vz, awake`. Read from it: the speed up on
+the first ticks for each depth (is it depth times a constant, capped, or a
+fixed speed), the tick it stops rising, and how far over its rest height
+it ends.
+
+**B. The player pushed out of the floor.** The same with the standing
+player, not moving, at four spots: (1) the middle of a flat polygon, (2) a
+seam between two polygons in one plane, (3) a ridge or valley seam where
+two polygons meet at an angle, (4) a point where three or more polygons
+meet. Columns: `tick, x, y, z, vx, vy, vz, in_air, crouch`. Read from it:
+the same as A, and for 2 to 4 whether the speed is larger than at 1 for
+the same depth and whether it leans sideways. This is the number the
+bounce most likely comes from.
+
+**C. Rest depth.** A crate and the player at rest on flat floor: the
+height of the bottom over the floor's plane, 30 ticks each. Columns:
+`tick, z`. The floor's height comes from the level file.
+
+**D. Falling asleep.** A drum knocked over by a melee hit, left to roll to
+a stop. Columns: `tick, x, y, z, vx, vy, vz, wx, wy, wz`. Read from it:
+the speeds on the last tick anything changes, and how many ticks they
+stayed under that before.
+
+**E. Fast bodies and thin walls.** A drum 2 wu from a thin wall (a
+railing panel or a door leaf of known thickness). Stop; write its speed
+toward the wall as 5, 10, 20, 40 and 80 wu a second; continue for 30
+ticks. Columns: `tick, x, y, z, vx, vy, vz`. Read from it: the speed at
+which it first passes through, if any.
+
+**F. A seam's normal.** A drum or ball written 1 wu over a ridge seam, at
+rest, at five places across the seam (0.02 and 0.01 to each side, and on
+it). Columns as E. Read from it: the direction it leaves on the tick after
+it touches, against each polygon's own normal.
+
+**G. What the set-up leaves behind.** Two snapshots at the same spot on
+Lockout, standing still in the open: one fresh, one after the set-up
+(crouch-walk under the low edge, let go of crouch there, walk back out).
+For each, save the whole player object, the player's entry in the players
+table, and the body's copy. Compare the two saves byte for byte. What
+differs, beyond the position's last digits, is what the set-up left.
+
+**H. The landing.** From each of G's two snapshots: write the player 3 wu
+over a known bounce seam, at rest, and let go; then the same over the
+middle of a flat polygon. 90 ticks. Columns as B. Read from it: the speed
+up on the tick after the first contact, the deepest the pill got (the
+lowest z against the floor's height), and whether `in_air` ever cleared.
+A bounce is a speed up above the jump's. Four cases: set-up or not, seam
+or not.
+
+**I. Height and bounce.** Run H with the set-up on the seam from 1, 2, 3,
+5 and 8 wu. Read from it: speed up against speed down at contact.
+
+### 4.4 What the numbers become
+
+| From | Goes to |
+|---|---|
+| A, B | the push-out rule of the title's profile: speed by depth, for a body and for the player's pill |
+| C | the allowed overlap |
+| D | the sleep speeds and time |
+| E | whether fast bodies are swept, and from what speed |
+| F | how a seam's contact normal is chosen |
+| G, H, I | the super bounce test's pass numbers in [glitches.md](glitches.md), and whether the cause is the one inferred in section 5 |
+
+A profile changes only what was measured. Everything else stays the
+engine's.
+
 ## 5. The glitches
 
 The list, with a test for each, is in [glitches.md](glitches.md). The best
@@ -523,10 +662,11 @@ the tests in glitches.md are the check.
 |---|---|
 | Rigid bodies with the tag's shapes, mass, centre of mass, inertia, damping | in, through the C interface |
 | Friction and restitution per shape, combined by the square root of the product | in (the contact callback) |
-| The level as a mesh of its collision surfaces | in; separate polygons with real seams are **not** (the mesh removes inner edges, which hides the seams the glitches need) |
+| The level as a mesh of its collision surfaces | in. Polygons given their own vertices keep real seams between them; a body made with edge removal does not feel them, one made without does |
+| What a contact tells the game | the point, the normal, the closing speed and the depth |
 | Joints outside a ragdoll (hinge, limited hinge, ball, swing-twist, spring, slider) | in |
 | Ragdoll rigs | in |
 | Lifts and holding volumes | the game's code, on the body's velocity |
 | Layers and the pairs that do not meet | 16 layers with a mask each; Halo 2's table is the game's to fill |
 | Halo 2's own overlap response, sleep thresholds, seams | to measure, then a per-title profile |
-| The player as a body in the world | not yet: the games still move players with their own code |
+| The player as a body in the world | a pill beside the game's own player, for measuring (it does not move the player yet): the push-out rule comes first, section 4 |

@@ -42,7 +42,7 @@ target_link_libraries(rukus PUBLIC Threads::Threads)
 
 if(RUKUS_TESTS)
 	enable_testing()
-	foreach(test smoke joints h2_glitches)
+	foreach(test smoke joints contacts h2_glitches)
 		add_executable(rukus_${test} tests/${test}.c)
 		target_link_libraries(rukus_${test} PRIVATE rukus)
 		set_target_properties(rukus_${test} PROPERTIES LINKER_LANGUAGE CXX)
