@@ -92,6 +92,12 @@ the game's world units.
   tick, and where it lands.
 - **Pass when:** it turns over and travels as far as in the original (*to
   measure*).
+- **In the game today** (a frag at the rear left wheel on Zanzibar's flat,
+  the game's probe, both engines; Halo 2 mode's `halo2.physics_engine`):
+  the Warthog rises 0.92 on classic and 0.83 on Rukus, reaches up.z about
+  -0.55 on both and lands on its wheels; Rukus spins it faster about z
+  (130 against 80 degrees a second). The Ghost rises 0.55 and 0.50. The
+  Scorpion barely moves on either.
 
 ### H2-5 Props pushed, tipped and rolled
 
@@ -122,6 +128,10 @@ the game's world units.
 ### H2-7 Ghost and Banshee boosting off geometry
 
 - **Kind:** Rukus. **Status:** listed. Spots *to measure*.
+- **In the game today:** the Ghost (and the Spectre and the Wraith) ride
+  Rukus hulls under the game's switch; the Banshee does not yet (on Rukus
+  an empty one falls, and one on the ground does not lift off in level
+  flight).
 
 ### H2-8 Sword flying
 
