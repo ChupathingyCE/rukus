@@ -13,8 +13,8 @@ decompilation by Aaron Summers (summers-aaron), commit `f0728e3`. Thanks
 to Aaron for it. Only Bungie's own code that sits on top of the library
 was read: the `havok_*`, `physics_*`, `character_physics_*`, collision
 definition, water, impact, breakable surface and soft ceiling units of
-`blamlibxbox`, and the vehicle units of `objectslibxbox`, with Bungie's own
-headers. The library's own units in that decompilation were not opened.
+`blamlibxbox`; the vehicle, damage, biped motor and object units of
+`objectslibxbox`; and Bungie's own headers. The library's own units in that decompilation were not opened.
 This page describes what the game asks for and what it does with the
 answer. It says nothing about how the library computes anything, and it
 holds no code from either.
@@ -501,7 +501,23 @@ the same ends with its radius less twice `minimum_radius` (at least
 `minimum_radius`), raised by `minimum_radius`, with "does this shape
 overlap anything" (5). Only when it is clear may the shape change. That is
 what holds a crouching player under a low ceiling. Spheres always pass.
-(seen in `update`; the swap itself happens in the motor system, not read)
+(seen in `update`)
+
+**The swap** (`objectslibxbox/motor_system_biped.cpp: biped_physics_update_crouch`,
+seen): the pill is either standing or crouching, nothing between. Pressing
+crouch sets the crouched flag and **rebuilds the body at once**
+(`havok_object_rebuild`). Letting go rebuilds it standing only when the
+test above said the shape may change; until then the player stays
+crouched. The crouch amount the animation shows moves separately, at the
+definition's `crouch_velocity` a second.
+
+**Crouching in the air moves the feet, not the head** (same as Halo 2,
+seen): while airborne (or in a crouched lunge) and the crouch amount is
+changing, (standing height - crouching height) x 30 x the tick's change
+is added to the velocity up before the step
+(`biped_physics_update_crouch`) and taken away after it
+(`motor_system_biped_move`, through `biped_calculate_crouch_velocity_delta`).
+Whatever the solver did in between is kept.
 
 ### 6.3 Ground mode: the velocity (`character_physics_mode_ground.cpp: update_internal`)
 
@@ -590,7 +606,18 @@ use the same k).
   Halo 2. (seen)
 - **Landing** is soft or hard by the tag's landing speeds and recovery
   times (`biped_start_landing`). The landing "damage" there is a camera
-  shake; real falling damage is in the motor system (not read).
+  shake.
+- **Falling damage** (`motor_system_biped.cpp: biped_falling_damage`,
+  seen): in ground mode, when the speed down (less the air crouch's term
+  and a moving level part's speed) is past the globals'
+  `runtime_maximum_falling_velocity` times the definition's
+  `ground.gravity_scale` (1 when not set), the globals' `distance_damage`
+  effect is applied. Skipped for units flagged for it, invulnerable or
+  dead ones, bipeds riding something, and **in game mode 2**. Mode 2 is
+  inferred to be multiplayer (the game variant is read only in mode 2).
+  With multiplayer bipeds also exempt from absolute collision damage
+  (9.2), **a fall does no damage in multiplayer** by these two paths (to
+  check in play). A non-player flagged for it is deleted on such a fall.
 
 ### 6.7 Other modes
 
@@ -838,6 +865,44 @@ boosting vehicle uses the globals' `boost_collision_damage`.
   `breakable_surfaces.cpp`). Breaking pushes nothing; the level's surfaces
   change (3.2) and bodies there are woken.
 
+### 9.3 Pushes from damage (`objectslibxbox/damage.cpp: damage_handle_acceleration`, `objects.cpp: object_apply_acceleration_info`, `object_clamp_acceleration`, `motor_tasks_common.cpp: biped_accelerate`)
+
+Everything damage does to motion is a change of velocity, the same
+whatever the mass. In order (seen):
+
+1. **Size:** the damage effect's `instantaneous_acceleration` times the
+   object's `acceleration_scale` (the parent's, for an attached object that
+   takes it from its parent). Not when the scale is 0.001 or less. A unit
+   with unit flag 18 is not pushed. One skull doubles pushes on everything
+   but players and vehicles with riders.
+2. **Direction:** a direct hit pushes along the shot. **An explosion pushes
+   from its center toward the object's center of mass, raised** by 0.75 of
+   half the physics box's height when the object touches anything (any
+   stored contact, physics flag 9 or 4, or a braking vehicle), else by
+   0.05 of it (`area_of_effect_cause_damage`).
+3. **Too small to count:** a biped ignores 0.3 or less; other units,
+   crates, machines, weapons and other listed types ignore 0.05 or less.
+4. **The cap** (`object_clamp_acceleration`): the push is cut so the speed
+   along its direction ends no higher than max(8, the push) for a biped,
+   max(20, the push) for anything else. A push on something already moving
+   that way adds less, or nothing.
+5. **By type** (`object_apply_acceleration_info`): vehicles, machines and
+   crates at the point struck (or the whole object); weapons and equipment
+   on the ground at the center; projectiles by their own code; creatures
+   by theirs; **bipeds through the motor system**.
+6. **A biped** (`biped_accelerate`): a definition may be immune (unit flag
+   bit 20). A living biped takes **half**. Unless it is a ragdoll, the
+   direction is **tilted up**: 0.45 is added to the unit direction's z,
+   which is normalized again, keeping the size. A push over 1.4 (before
+   halving), or any push on a ragdoll, **forces the airborne state**. Dead,
+   flying, or flagged bipeds also get a random spin of up to 0.3. A dead
+   biped not yet a ragdoll, struck hard, is turned to face the push.
+7. The change goes to the bodies (`havok_object_apply_acceleration`; an
+   angular push is scaled by mass, H3-22).
+
+Halo 2's rule is close: half for a living biped, a lift of 0.15 (Halo 3:
+0.45), over 1.4 a strong hit.
+
 ## 10. Soft ceilings (`scenario_soft_ceilings.cpp`)
 
 Each BSP's design tag holds soft ceiling triangles in groups, under a tree
@@ -850,8 +915,36 @@ The game queries them itself: triangles within a sphere (up to 256), a
 contact normal by the same 3-plane clip as the ground (6.5), and pushing a
 point out (the camera) with "sphere against triangle" (5): along the
 triangle when the contact is steeper than 85 degrees, else along the
-normal. Player bipeds not in a flying vehicle are checked each tick; the
-push-back velocity itself is in the object code (not read; to read next).
+normal. Player bipeds not in a flying vehicle are checked each tick.
+
+**The push-back** (`objectslibxbox/objects.cpp: object_update_soft_ceiling`,
+seen). It acts on the object's ultimate parent, so a player in a vehicle
+pushes the vehicle back. Not for objects with damage flag bit 2 (dead).
+
+| | Biped | Anything else |
+|---|---|---|
+| push acceleration | 30 | 20 |
+| damping of speed along the ceiling | 2 a second | 1 a second |
+| damping of speed along the normal | 8 a second | 4 a second |
+| query radius | 1 to 6 | 3 to 10 |
+
+- The query sphere sits at the center of mass. Its radius is twice the
+  distance to the tested point, or twice a tick's travel if more, held
+  inside the range above; while already touching a ceiling it is the top
+  of the range.
+- When a push normal is found (and the opposite, "pull" side does not win
+  by more triangles or less depth), the velocity gains normal x dt x
+  acceleration x the depth into the ceiling. Then the part along the
+  normal is times (1 - dt x normal damping) and the rest times
+  (1 - dt x along damping). The result is **set** on the object.
+- The object's physics flag 19 remembers "touching a ceiling" for the next
+  tick.
+- **Soft kill** (type 1): the first touch starts a clock. Touching again
+  between 3 and 6 s after that start kills the unit (damage flag 64) and
+  wakes it. After 6 s the clock starts again.
+- **Slip** (type 2): a biped in ground mode is told it is in a slip volume
+  (6.5).
+
 The physics library is used here only for the tree query and the sphere
 and triangle test, so Rukus needs a tree query over game-owned triangles,
 or the game keeps its own.
@@ -937,8 +1030,11 @@ this.
 | H3-10 | **Warthogs and Scorpions that do not slide on slopes** | gravity along the ground scaled when more than half the wheels grip (7.5) | **confirmed** |
 | H3-11 | **Sliding down steep or slip surfaces** | ground needs k over the minimum; slip surfaces raise the minimum above their own k (6.5); gravity only when the change is capped | **confirmed** |
 | H3-12 | **Coyote time** (a jump just off a ledge) | 0.18 s x the reaction scale before falling starts (6.6) | **confirmed** |
-| H3-13 | **Grenade jumps** | on the ground a push is slowed only by acceleration x dt a tick plus adhesion; in the air nothing damps it (6.3). The blast's own push is in the damage code (not read) | **hypothesis** |
-| H3-14 | **Crouch jump height** | feet stay put, the head drops (6.2); standing up is tested with a thinner pill | **hypothesis** (the swap is in the motor system, not read) |
+| H3-13 | **Grenade jumps** | the blast aims at a point raised by 0.75 of the body's half height when it touches anything (so a player on the ground is pushed up as well as away); a living biped takes half the push, tilted up by 0.45, and a push over 1.4 forces the airborne state; the push is held so the speed along it is at most max(8, the push); after that, nothing in the air damps it (6.3, 9.3) | **confirmed** (the launch's size, to measure) |
+| H3-14 | **Crouch jump height** | crouching in the air adds (standing - crouching height) x 30 x the change up before the step and takes it off after (6.2); the pill swaps at once while the feet stay put | mechanism **confirmed** (same as Halo 2); the gain to measure |
+| H3-24 | **Teabag ragdolls** | a player on the ground crouching or standing up within 0.4 of a dead biped's marker forces the nearest corpse into a ragdoll, if one may be made (`biped_physics_update_crouch`) | **confirmed** |
+| H3-25 | **Soft ceilings that bounce vehicles back** | the push acts on the ultimate parent at 20 x depth, with the velocity set (10) | **confirmed** |
+| H3-26 | **No falling deaths in multiplayer** | falling damage skipped in game mode 2; absolute collision damage off for multiplayer bipeds (6.6, 9.2) | **confirmed** in code; that mode 2 is multiplayer is inferred |
 | H3-15 | **Edge standing and ledge clipping** | the bottom sphere's edge contacts give tilted normals; two-plane creases; small slacks (0.025, 0.002) accept marginal edges (6.5) | **hypothesis** |
 | H3-16 | **Lunge flying** | lunge at most 12 x dt more a tick; on leaving, held only to the start speed + 0.8 and + 0.3 up (6.7) | limits **confirmed** |
 | H3-17 | **Crates do not bounce** | contact resting velocity set to the largest float; the game's own estimate uses no restitution (1.1) | **hypothesis** (to measure) |
@@ -976,6 +1072,8 @@ against this one:
 | bullets and grenades in physics | no | not as bodies (inferred) |
 | soft surfaces (sinking) | not described | five sink classes |
 | collision damage from the solver's impulse | yes | from the game's own estimate |
+| damage push on a living biped | half, lifted 0.15 | half, tilted up 0.45, capped at max(8, the push) along it |
+| crouching in the air moves the feet | yes | yes |
 
 ## 16. What Rukus is missing for Halo 3
 
@@ -1039,11 +1137,17 @@ Also needed, lower: the contact callback delay; 60 contacts kept per body;
 the world's continuous mode with an expected top speed; a stable order for
 the same results on host and client.
 
-## 17. Not read yet
+## 17. Slope limits
 
-These sit in Bungie code outside the files read for this page, and are the
-next to read: the soft ceiling's push-back velocity and the
-"apply acceleration" path from damage (`objects.cpp`, the damage code:
-grenade jumps); the biped motor system's movement input, crouch swap and
-real falling damage (`motor_system_biped.cpp`); the tag postprocess that
-turns slope angles into the `_k` limits.
+The character definition holds the slope angles (`maximum_slope_angle`,
+downhill and uphill falloff and cutoff angles, radians) and, beside them,
+the cosine limits the ground code compares against (`minimum_normal_k`,
+`downhill_k0`, `_k1`, `uphill_k0`, `_k1`;
+`include/physics/character_physics_definition_types.h`). **Nothing in the
+retail game writes the `_k` fields**: no unit sets them, so the tag tools
+computed them when the maps were built and they ship in the map. Rukus and
+the port should read them from the map, not work them out. That each is
+the cosine of its angle is inferred; to check against the map's values.
+The angle itself is read at run time only by the foot placement, which
+holds the ground normal inside a cone of `maximum_slope_angle`
+(`bipeds.cpp`).
