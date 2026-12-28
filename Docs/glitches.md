@@ -157,6 +157,10 @@ the game's world units.
 Halo 3 and the later Havok-era games get their own sections when their
 physics is on Rukus (each title with its own tuning).
 
+Halo 3's candidates, with where each sits in the game's own code, are
+listed in [halo3-game-physics.md](halo3-game-physics.md), section 14. They
+become entries here as their tests are written.
+
 ## Not here
 
 Halo 1's physics is the game's own retail code and already behaves as it
