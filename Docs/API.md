@@ -73,7 +73,7 @@ otherwise, and a title's profile carries the measured numbers.
 | A body that cannot turn (a living biped's pill) | `RUKUS_BODY_NO_TURNING` |
 | Velocity at a point; pushes at a point | `rukus_body_point_velocity`, `rukus_body_add_impulse`, `rukus_body_add_velocity_at`, `rukus_body_add_force` |
 | Taken to a pose within a step | `rukus_body_move_kinematic` (keyframed), `rukus_body_drive` (moving) |
-| Reads: motion, centre of mass, inverse inertia, bounds, active | `rukus_body_motion`, `rukus_body_center_of_mass`, `rukus_body_inverse_inertia`, `rukus_body_bounds`, `rukus_body_active` |
+| Reads: motion, centre of mass, inverse inertia, bounds, active, the game's value | `rukus_body_motion`, `rukus_body_center_of_mass`, `rukus_body_inverse_inertia`, `rukus_body_bounds`, `rukus_body_active`, `rukus_body_user` |
 
 ## 5. Phantoms
 

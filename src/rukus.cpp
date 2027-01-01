@@ -1024,6 +1024,119 @@ rukus_shape *rukus_shape_hull(float const *points, int point_count, float convex
 	return result_of(settings.Create(), "hull");
 }
 
+rukus_shape *rukus_shape_spheres(float const *centres, float const *radii, int count, struct rukus_material const *m)
+{
+	if (!centres || !radii || count <= 0)
+		return nullptr;
+	RefConst<PhysicsMaterial> made = material_of(m);
+	if (count == 1)
+	{
+		Ref<Shape> one = new SphereShape(radii[0], made);
+		if (centres[0] == 0.f && centres[1] == 0.f && centres[2] == 0.f)
+			return hand_out(one);
+		return result_of(RotatedTranslatedShapeSettings(vec(centres), Quat::sIdentity(), one).Create(), "spheres");
+	}
+	StaticCompoundShapeSettings compound;
+	for (int index = 0; index < count; index++)
+		compound.AddShape(vec(&centres[3 * index]), Quat::sIdentity(), new SphereShape(radii[index], made));
+	return result_of(compound.Create(), "spheres");
+}
+
+/* one part of a physics model: its shape, where it sits and how it turns;
+nullptr none */
+static rukus_shape *model_part(struct rukus_model_shape const &in, float at[3], float turn[4])
+{
+	struct rukus_material const *m = &in.material;
+
+	at[0] = at[1] = at[2] = 0.f;
+	turn[0] = turn[1] = turn[2] = 0.f;
+	turn[3] = 1.f;
+	switch (in.type)
+	{
+	case RUKUS_MODEL_SPHERE:
+		if (!(in.radius > 0.f))
+			return nullptr;
+		std::memcpy(at, in.a, 3 * sizeof(float));
+		return rukus_shape_sphere(in.radius, m);
+	case RUKUS_MODEL_PILL:
+		if (!(in.radius > 0.f))
+			return nullptr;
+		return rukus_shape_capsule_between(in.a, in.b, in.radius, m, at, turn);
+	case RUKUS_MODEL_BOX:
+	{
+		/* (the solid's outside: the core and its rounding; the engine's box
+		rounds inside its outside, by the same radius, or its own 0.05 m, at
+		most half the thinnest side) */
+		float half[3] = { in.half[0] + in.radius, in.half[1] + in.radius, in.half[2] + in.radius };
+		float least = std::min(half[0], std::min(half[1], half[2]));
+		if (!(least > 0.f))
+			return nullptr;
+		float rounding = in.radius > 0.f ? in.radius : std::min(0.05f, 0.5f * least);
+		std::memcpy(at, in.position, 3 * sizeof(float));
+		rukus_quat_normalize(in.rotation, turn);
+		return rukus_shape_box(half, std::min(rounding, 0.5f * least), m);
+	}
+	case RUKUS_MODEL_HULL:
+		if (!in.points || in.point_count < 4)
+			return nullptr;
+		return rukus_shape_hull(in.points, in.point_count, in.radius > 0.f ? in.radius : 0.02f, m);
+	default:
+		return nullptr;
+	}
+}
+
+rukus_shape *rukus_shape_model(struct rukus_model_shape const *parts, int count, float const center_of_mass[3])
+{
+	if (!parts || count <= 0)
+		return nullptr;
+	Array<rukus_compound_part> made;
+	for (int index = 0; index < count; index++)
+	{
+		rukus_compound_part part;
+		part.shape = model_part(parts[index], part.position, part.rotation);
+		if (!part.shape)
+		{
+			log_line("model part %d: none", index);
+			continue;
+		}
+		rukus_shape_set_key(part.shape, parts[index].key);
+		made.push_back(part);
+	}
+	if (made.empty())
+		return nullptr;
+	rukus_shape *whole;
+	if (made.size() == 1)
+	{
+		rukus_compound_part &one = made[0];
+		bool placed = one.position[0] == 0.f && one.position[1] == 0.f && one.position[2] == 0.f &&
+			one.rotation[0] == 0.f && one.rotation[1] == 0.f && one.rotation[2] == 0.f;
+		if (placed)
+			whole = one.shape;
+		else
+		{
+			whole = rukus_shape_transformed(one.shape, one.position, one.rotation);
+			rukus_shape_release(one.shape);
+		}
+	}
+	else
+	{
+		whole = rukus_shape_compound(made.data(), (int)made.size());
+		for (rukus_compound_part &part : made)
+			rukus_shape_release(part.shape);
+	}
+	if (!whole || !center_of_mass)
+		return whole;
+	/* (the model's centre of mass: the shape's own moved to it, the shape
+	where it was) */
+	float own[3], offset[3];
+	rukus_shape_center_of_mass(whole, own);
+	for (int k = 0; k < 3; k++)
+		offset[k] = center_of_mass[k] - own[k];
+	rukus_shape *moved = rukus_shape_offset_center_of_mass(whole, offset);
+	rukus_shape_release(whole);
+	return moved;
+}
+
 rukus_shape *rukus_shape_transformed(rukus_shape *shape, float const position[3], float const rotation[4])
 {
 	if (!shape)
@@ -1433,6 +1546,10 @@ int rukus_body_create(rukus_world *world, struct rukus_body_desc const *desc)
 	body.mGravityFactor = desc->gravity_factor;
 	if (desc->max_linear_velocity > 0.f)
 		body.mMaxLinearVelocity = desc->max_linear_velocity;
+	if (desc->max_angular_velocity > 0.f)
+		body.mMaxAngularVelocity = desc->max_angular_velocity;
+	if (desc->flags & RUKUS_BODY_NO_TURNING)
+		body.mAllowedDOFs = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
 	if (desc->flags & RUKUS_BODY_LINEAR_CAST)
 		body.mMotionQuality = EMotionQuality::LinearCast;
 	if (desc->flags & RUKUS_BODY_NEVER_SLEEP)
@@ -1608,8 +1725,63 @@ void rukus_body_set_velocity(rukus_world *world, int body, float const linear[3]
 	world_state *w = state(world);
 	BodyID id = body_id(w, body);
 
-	if (!id.IsInvalid())
-		w->system.GetBodyInterfaceNoLock().SetLinearAndAngularVelocity(id, vec(linear), vec(angular));
+	if (id.IsInvalid())
+		return;
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	if (linear && angular)
+		bodies.SetLinearAndAngularVelocity(id, vec(linear), vec(angular));
+	else if (linear)
+		bodies.SetLinearVelocity(id, vec(linear));
+	else if (angular)
+		bodies.SetAngularVelocity(id, vec(angular));
+}
+
+void rukus_body_point_velocity(rukus_world *world, int body, float const point[3], float velocity[3])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+	{
+		velocity[0] = velocity[1] = velocity[2] = 0.f;
+		return;
+	}
+	store(w->system.GetBodyInterfaceNoLock().GetPointVelocity(id, RVec3(vec(point))), velocity);
+}
+
+void rukus_body_add_velocity_at(rukus_world *world, int body, float const change[3], float const point[3])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+		return;
+	BodyLockWrite lock(w->system.GetBodyLockInterfaceNoLock(), id);
+	if (!lock.Succeeded() || !lock.GetBody().IsDynamic())
+		return;
+	Body &b = lock.GetBody();
+	float mass = 1.f / b.GetMotionProperties()->GetInverseMass();
+	Vec3 impulse = vec(change) * mass;
+	if (point)
+		b.AddImpulse(impulse, RVec3(vec(point)));
+	else
+		b.AddImpulse(impulse);
+	lock.ReleaseLock();
+	w->system.GetBodyInterfaceNoLock().ActivateBody(id);
+}
+
+void rukus_body_add_force(rukus_world *world, int body, float const force[3], float const point[3])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+		return;
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	if (point)
+		bodies.AddForce(id, vec(force), RVec3(vec(point)));
+	else
+		bodies.AddForce(id, vec(force));
 }
 
 void rukus_body_add_velocity(rukus_world *world, int body, float const linear[3])
@@ -1644,6 +1816,88 @@ void rukus_body_add_angular_impulse(rukus_world *world, int body, float const im
 
 	if (!id.IsInvalid())
 		w->system.GetBodyInterfaceNoLock().AddAngularImpulse(id, vec(impulse));
+}
+
+int rukus_body_motion(rukus_world *world, int body)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+		return -1;
+	switch (w->system.GetBodyInterfaceNoLock().GetMotionType(id))
+	{
+	case EMotionType::Dynamic:
+		return RUKUS_DYNAMIC;
+	case EMotionType::Kinematic:
+		return RUKUS_KEYFRAMED;
+	default:
+		return RUKUS_STATIC;
+	}
+}
+
+void rukus_body_center_of_mass(rukus_world *world, int body, float center[3])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+	{
+		center[0] = center[1] = center[2] = 0.f;
+		return;
+	}
+	store(Vec3(w->system.GetBodyInterfaceNoLock().GetCenterOfMassPosition(id)), center);
+}
+
+void rukus_body_inverse_inertia(rukus_world *world, int body, float inverse[9])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	std::memset(inverse, 0, 9 * sizeof(float));
+	if (id.IsInvalid())
+		return;
+	BodyLockRead lock(w->system.GetBodyLockInterfaceNoLock(), id);
+	if (!lock.Succeeded() || !lock.GetBody().IsDynamic())
+		return;
+	Mat44 m = lock.GetBody().GetInverseInertia();
+	for (int row = 0; row < 3; row++)
+		for (int column = 0; column < 3; column++)
+			inverse[3 * row + column] = m(row, column);
+}
+
+void rukus_body_bounds(rukus_world *world, int body, float low[3], float high[3])
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+	{
+		low[0] = low[1] = low[2] = high[0] = high[1] = high[2] = 0.f;
+		return;
+	}
+	AABox box = w->system.GetBodyInterfaceNoLock().GetTransformedShape(id).GetWorldSpaceBounds();
+	store(box.mMin, low);
+	store(box.mMax, high);
+}
+
+unsigned int rukus_body_user(rukus_world *world, int body)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	return id.IsInvalid() ? 0 : (unsigned int)(w->system.GetBodyInterfaceNoLock().GetUserData(id) & USER_MASK);
+}
+
+void rukus_body_set_user(rukus_world *world, int body, unsigned int user)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+		return;
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	bodies.SetUserData(id, (bodies.GetUserData(id) & ~USER_MASK) | user);
 }
 
 float rukus_body_mass(rukus_world *world, int body)
