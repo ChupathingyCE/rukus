@@ -255,6 +255,7 @@ struct body_slot
 	bool rig;
 	/* (RUKUS_BODY_KEEP_CONTACTS) */
 	bool keep_contacts;
+	bool phantom;
 };
 
 /* a kept contact of the last step: body's, of rukus_body_contacts */
@@ -276,7 +277,7 @@ struct pair_state
 /* a listener's news, held until the step is over */
 struct news
 {
-	enum { ADDED, REMOVED, AWAKE, ASLEEP } kind;
+	enum { ADDED, REMOVED, AWAKE, ASLEEP, ENTER, LEAVE } kind;
 	struct rukus_contact contact;
 	int body_a, body_b;
 	/* (AWAKE, ASLEEP: the body, its number found when told) */
@@ -402,6 +403,10 @@ struct world_state
 	Array<kept_contact> kept;
 	/* the pairs of bodies touching, with a body keeping its contacts */
 	UnorderedMap<uint64, pair_state> pairs;
+	/* each phantom's bodies inside: (phantom << 32 | body), the pairs of
+	parts touching; and the order they came in */
+	UnorderedMap<uint64, int> inside;
+	Array<uint64> inside_order;
 	Array<news> held;
 	activations activation_listener;
 	Array<sleep_watch> watched;
@@ -434,6 +439,7 @@ int keep(world_state *w, BodyID id, bool added, bool rig, bool keep_contacts)
 	slot.added = added;
 	slot.rig = rig;
 	slot.keep_contacts = keep_contacts;
+	slot.phantom = false;
 	w->bodies.push_back(slot);
 	int number = (int)w->bodies.size() - 1;
 	if (w->numbers.size() <= id.GetIndex())
@@ -491,10 +497,18 @@ void tell(world_state *w, news const &item)
 		if (w->listener.contact_removed)
 			w->listener.contact_removed(w->listener.context, item.body_a, item.body_b);
 		break;
+	case news::ENTER:
+		if (w->listener.phantom_enter)
+			w->listener.phantom_enter(w->listener.context, item.body_a, item.body_b);
+		break;
+	case news::LEAVE:
+		if (w->listener.phantom_leave)
+			w->listener.phantom_leave(w->listener.context, item.body_a, item.body_b);
+		break;
 	default:
 	{
 		int body = number_of(w, item.id);
-		if (body >= 0 && w->listener.activation)
+		if (body >= 0 && !w->bodies[(size_t)body].phantom && w->listener.activation)
 			w->listener.activation(w->listener.context, body, item.user, item.kind == news::AWAKE ? 1 : 0);
 		break;
 	}
@@ -530,6 +544,23 @@ void contacts_forget_body(world_state *w, int body)
 		item.kind = news::REMOVED;
 		item.body_a = (int)(uint32)(key >> 32);
 		item.body_b = (int)(uint32)key;
+		tell(w, item);
+	}
+	for (size_t index = 0; index < w->inside_order.size();)
+	{
+		uint64 key = w->inside_order[index];
+		int phantom = (int)(uint32)(key >> 32), inside = (int)(uint32)key;
+		if (phantom != body && inside != body)
+		{
+			index++;
+			continue;
+		}
+		w->inside.erase(key);
+		w->inside_order.erase(w->inside_order.begin() + (ptrdiff_t)index);
+		news item {};
+		item.kind = news::LEAVE;
+		item.body_a = phantom;
+		item.body_b = inside;
 		tell(w, item);
 	}
 	for (size_t index = 0; index < w->kept.size();)
@@ -580,12 +611,21 @@ void body_info(world_state const *w, const Body &body, const SubShapeID &part, s
 	}
 }
 
+void phantom_touch(world_state *w, int phantom, int body);
+void phantom_untouch(world_state *w, int phantom, int body);
+
 void contacts::report(const Body &a, const Body &b, const ContactManifold &manifold, ContactSettings &settings,
 	bool added)
 {
 	if (!world)
 		return;
 	int number_a = number_of(world, a.GetID()), number_b = number_of(world, b.GetID());
+	if (a.IsSensor() || b.IsSensor())
+	{
+		if (added && number_a >= 0 && number_b >= 0)
+			phantom_touch(world, a.IsSensor() ? number_a : number_b, a.IsSensor() ? number_b : number_a);
+		return;
+	}
 	/* (the step's links, for its groups) */
 	if (number_a >= 0 && number_b >= 0 && a.IsDynamic() && b.IsDynamic())
 		world->links.push_back(std::make_pair(number_a, number_b));
@@ -653,6 +693,45 @@ void contacts::report(const Body &a, const Body &b, const ContactManifold &manif
 		item.contact.restitution = settings.mCombinedRestitution;
 		world->kept.push_back(item);
 	}
+}
+
+/* a body's part came into a phantom: told when it is its first */
+void phantom_touch(world_state *w, int phantom, int body)
+{
+	uint64 key = ((uint64)(uint32)phantom << 32) | (uint32)body;
+	auto found = w->inside.try_emplace(key, 0);
+
+	if (found.first->second++ > 0)
+		return;
+	w->inside_order.push_back(key);
+	news item {};
+	item.kind = news::ENTER;
+	item.body_a = phantom;
+	item.body_b = body;
+	tell(w, item);
+}
+
+void phantom_untouch(world_state *w, int phantom, int body)
+{
+	uint64 key = ((uint64)(uint32)phantom << 32) | (uint32)body;
+	auto found = w->inside.find(key);
+
+	if (found == w->inside.end() || --found->second > 0)
+		return;
+	w->inside.erase(found);
+	for (size_t index = 0; index < w->inside_order.size(); index++)
+	{
+		if (w->inside_order[index] == key)
+		{
+			w->inside_order.erase(w->inside_order.begin() + (ptrdiff_t)index);
+			break;
+		}
+	}
+	news item {};
+	item.kind = news::LEAVE;
+	item.body_a = phantom;
+	item.body_b = body;
+	tell(w, item);
 }
 
 ValidateResult contacts::OnContactValidate(const Body &a, const Body &b, RVec3Arg,
@@ -805,6 +884,12 @@ void contacts::OnContactRemoved(const SubShapeIDPair &pair)
 	int a = number_of(world, pair.GetBody1ID()), b = number_of(world, pair.GetBody2ID());
 	if (a < 0 || b < 0)
 		return;
+	if (world->bodies[(size_t)a].phantom || world->bodies[(size_t)b].phantom)
+	{
+		bool phantom_a = world->bodies[(size_t)a].phantom;
+		phantom_untouch(world, phantom_a ? a : b, phantom_a ? b : a);
+		return;
+	}
 	auto found = world->pairs.find(pair_key(a, b));
 	if (found != world->pairs.end() && found->second.count > 0)
 		found->second.count--;
@@ -2056,6 +2141,81 @@ int rukus_world_group_bodies(rukus_world *world, int group, int *bodies, int mos
 	int first = w->group_first[(size_t)group], count = w->group_first[(size_t)group + 1] - first;
 	for (int index = 0; index < count && index < most && bodies; index++)
 		bodies[index] = w->group_bodies[(size_t)(first + index)];
+	return count;
+}
+
+void rukus_phantom_desc_init(struct rukus_phantom_desc *desc)
+{
+	std::memset(desc, 0, sizeof(*desc));
+	desc->rotation[3] = 1.f;
+}
+
+int rukus_phantom_create(rukus_world *world, struct rukus_phantom_desc const *desc)
+{
+	world_state *w = state(world);
+
+	if (!w || !desc)
+		return -1;
+	RefConst<Shape> shape;
+	Vec3 at = vec(desc->position);
+	if (desc->shape)
+		shape = shape_of(desc->shape);
+	else
+	{
+		/* (the box low..high: its middle moved out, in the phantom's frame) */
+		Vec3 low = vec(desc->low), high = vec(desc->high), half = 0.5f * (high - low);
+		if (!(half.GetX() > 0.f && half.GetY() > 0.f && half.GetZ() > 0.f))
+			return -1;
+		Ref<Shape> box = new BoxShape(half, 0.f);
+		Vec3 middle = 0.5f * (low + high);
+		if (middle.IsNearZero())
+			shape = box;
+		else
+		{
+			Shape::ShapeResult moved = RotatedTranslatedShapeSettings(middle, Quat::sIdentity(), box).Create();
+			if (moved.HasError())
+				return -1;
+			shape = moved.Get();
+		}
+	}
+	BodyCreationSettings body(shape, RVec3(at), quat(desc->rotation), EMotionType::Kinematic, (ObjectLayer)desc->layer);
+	body.mIsSensor = true;
+	body.mAllowSleeping = false;
+	body.mUserData = (uint64)desc->user;
+	body.mCollisionGroup = CollisionGroup(w->filter, desc->system_group, (CollisionGroup::SubGroupID)w->bodies.size());
+	BodyID id = w->system.GetBodyInterfaceNoLock().CreateAndAddBody(body, EActivation::Activate);
+	if (id.IsInvalid())
+	{
+		log_line("no phantom (%d of at most %d)", (int)w->system.GetNumBodies(), (int)w->system.GetMaxBodies());
+		return -1;
+	}
+	int number = keep(w, id, true, false, false);
+	w->bodies[(size_t)number].phantom = true;
+	return number;
+}
+
+int rukus_body_is_phantom(rukus_world const *world, int body)
+{
+	world_state const *w = state(world);
+
+	return !body_id(w, body).IsInvalid() && w->bodies[(size_t)body].phantom ? 1 : 0;
+}
+
+int rukus_phantom_overlaps(rukus_world *world, int phantom, int *bodies, int most)
+{
+	world_state *w = state(world);
+	int count = 0;
+
+	if (!w)
+		return 0;
+	for (uint64 key : w->inside_order)
+	{
+		if ((int)(uint32)(key >> 32) != phantom)
+			continue;
+		if (bodies && count < most)
+			bodies[count] = (int)(uint32)key;
+		count++;
+	}
 	return count;
 }
 
