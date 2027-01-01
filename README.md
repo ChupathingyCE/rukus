@@ -27,8 +27,10 @@ Milenko x Horrible Dev.
 - **Halo tuning by BirchWood.** The way Chupathingy's games use this engine
   (Halo 1's ragdolls; Halo 2's props, vehicle hulls and ragdoll rigs) was
   built and tuned to the games' own numbers over many test rounds by
-  BirchWood (BirchWoodGod). That tuning lives in the games' code and is
-  what Rukus's interface was shaped around.
+  BirchWood (BirchWoodGod). Its engine side now lives here: building a body
+  from a physics model (`rukus_shape_model`) and Halo 2's profile's solver
+  iterations and sleep (`rukus_profile_get`). The rest stays in the
+  games' code.
 - **Behavior** is reproduced from the games' own data (each object's mass,
   inertia, friction, restitution, damping and constraint limits) and from
   watching the games play. No code from any proprietary physics engine is
@@ -57,18 +59,29 @@ and unit tests) is untouched.
 `include/rukus.h`. Only ints, floats and pointers cross it (no doubles,
 64-bit integers, longs or structures by value), so a game built with an
 old console's or a 32-bit ABI can call it. Units are the caller's;
-rotations are quaternions x y z w. A world's contacts can be adjusted by
-the game (`rukus_contact_callback`): that is where each game's friction
-and bounce rules go.
+rotations are quaternions x y z w.
+
+It is shaped to what the Havok-era games ask of their physics
+(`Docs/API.md`): a world with a collision filter and system groups,
+sleeping groups, contacts after the step and a listener, bodies built
+from a physics model, phantoms, the six joints, queries, and a profile
+per title (`rukus_profile_get`: Halo 2 and Halo 3 so far) whose rules a
+world applies itself. A game calls it through a thin layer of its own.
 
 ## Plan
 
 1. Jolt brought in with its history and notice. (done)
-2. A C interface for the engine. (done: what the games use today)
+2. A C interface for the engine. (done)
 3. Rigid bodies from object data: barrels and crates that tip and roll.
-4. Constraints: hinged and sprung parts (platforms that sway).
-5. Vehicle hulls and ragdolls for every title, with each title's tuning.
-6. The glitch list (`Docs/glitches.md`) as tests.
+   (done: `rukus_shape_model`)
+4. Constraints: hinged and sprung parts (platforms that sway). (done: the
+   six joints)
+5. The game-facing API of `Docs/API.md`, and a profile per title. (done:
+   Halo 2, Halo 3; ODST and Reach next)
+6. The glitch list (`Docs/glitches.md`) as tests. (started:
+   `tests/h2_glitches.c`, on Halo 2's profile)
+7. The measured numbers of `Docs/BEHAVIOR-H2.md` section 4 into Halo 2's
+   profile.
 
 ## License
 

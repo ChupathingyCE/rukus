@@ -427,6 +427,8 @@ struct world_state
 	Array<int> group_first, group_bodies;
 	/* (the step's links between awake moving bodies) */
 	Array<std::pair<int, int>> links;
+	bool has_profile = false;
+	struct rukus_profile profile {};
 };
 
 inline world_state *state(rukus_world *world) { return (world_state *)world; }
@@ -620,6 +622,70 @@ void body_info(world_state const *w, const Body &body, const SubShapeID &part, s
 }
 
 void phantom_touch(world_state *w, int phantom, int body);
+
+/* one side's friction and restitution by the profile: its shape's material
+where it has one, else its body's */
+void side_of(const Body &body, const SubShapeID &part, float &friction, float &restitution)
+{
+	const PhysicsMaterial *m = body.GetShape()->GetMaterial(part);
+
+	if (m && m != PhysicsMaterial::sDefault)
+	{
+		const material *ours = static_cast<const material *>(m);
+		friction = ours->friction;
+		restitution = ours->restitution;
+		return;
+	}
+	friction = body.GetFriction();
+	restitution = body.GetRestitution();
+}
+
+/* a title's rules on a contact: the two sides combined, a biped thrown by
+a moving vehicle, two very unequal masses evened out */
+void profile_contact(world_state *w, const Body &a, const Body &b, const ContactManifold &manifold,
+	struct rukus_contact const &contact, ContactSettings &settings)
+{
+	struct rukus_profile const &p = w->profile;
+
+	if (p.combine_square_root)
+	{
+		float fa, ra, fb, rb;
+		side_of(a, manifold.mSubShapeID1, fa, ra);
+		side_of(b, manifold.mSubShapeID2, fb, rb);
+		settings.mCombinedFriction = sqrtf(std::max(0.f, fa * fb));
+		settings.mCombinedRestitution = sqrtf(std::max(0.f, ra * rb));
+	}
+	if (p.vehicle_throw_speed > 0.f)
+	{
+		bool biped_a = contact.a.layer == p.biped_layer, biped_b = contact.b.layer == p.biped_layer;
+		bool vehicle_a = contact.a.layer < 32 && ((p.vehicle_layers >> contact.a.layer) & 1);
+		bool vehicle_b = contact.b.layer < 32 && ((p.vehicle_layers >> contact.b.layer) & 1);
+		if ((biped_a && vehicle_b) || (biped_b && vehicle_a))
+		{
+			const Body &vehicle = vehicle_a ? a : b;
+			RVec3 at(vec(contact.point));
+			if (vehicle.GetPointVelocity(at).Length() > p.vehicle_throw_speed)
+			{
+				settings.mCombinedFriction = 0.f;
+				settings.mCombinedRestitution = 1.f;
+			}
+		}
+	}
+	if (p.mass_ratio > 1.f && a.IsDynamic() && b.IsDynamic())
+	{
+		float inverse_a = a.GetMotionProperties()->GetInverseMass(), inverse_b = b.GetMotionProperties()->GetInverseMass();
+		if (inverse_a > 0.f && inverse_b > 0.f)
+		{
+			/* (the heavier's inverse mass raised so it is mass_ratio times
+			the lighter's mass) */
+			float ratio = inverse_b / inverse_a;
+			if (ratio > p.mass_ratio)
+				settings.mInvMassScale1 = settings.mInvInertiaScale1 = ratio / p.mass_ratio;
+			else if (1.f / ratio > p.mass_ratio)
+				settings.mInvMassScale2 = settings.mInvInertiaScale2 = (1.f / ratio) / p.mass_ratio;
+		}
+	}
+}
 void phantom_untouch(world_state *w, int phantom, int body);
 
 void contacts::report(const Body &a, const Body &b, const ContactManifold &manifold, ContactSettings &settings,
@@ -639,7 +705,7 @@ void contacts::report(const Body &a, const Body &b, const ContactManifold &manif
 		world->links.push_back(std::make_pair(number_a, number_b));
 	bool keep_a = number_a >= 0 && world->bodies[(size_t)number_a].keep_contacts;
 	bool keep_b = number_b >= 0 && world->bodies[(size_t)number_b].keep_contacts;
-	if (!world->callback && !keep_a && !keep_b)
+	if (!world->callback && !world->has_profile && !keep_a && !keep_b)
 		return;
 	struct rukus_contact contact;
 	RVec3 at = manifold.GetWorldSpaceContactPointOn1(0);
@@ -652,6 +718,8 @@ void contacts::report(const Body &a, const Body &b, const ContactManifold &manif
 	store(-manifold.mWorldSpaceNormal, contact.reversed_normal);
 	contact.closing_speed = (a.GetPointVelocity(at) - b.GetPointVelocity(at)).Dot(manifold.mWorldSpaceNormal);
 	contact.depth = manifold.mPenetrationDepth;
+	if (world->has_profile)
+		profile_contact(world, a, b, manifold, contact, settings);
 	if (world->callback)
 		world->callback(world->callback_context, &contact, &settings.mCombinedFriction, &settings.mCombinedRestitution);
 	if (!keep_a && !keep_b)
@@ -754,6 +822,31 @@ ValidateResult contacts::OnContactValidate(const Body &a, const Body &b, RVec3Ar
 	info_a.has_material = info_b.has_material = 0;
 	return world->allow(world->allow_context, &info_a, &info_b) ? ValidateResult::AcceptContact :
 		ValidateResult::RejectContact;
+}
+
+/* before a step: every awake moving body's speed and spin held to the
+profile's caps */
+void profile_caps(world_state *w)
+{
+	float top_speed = w->profile.top_speed, top_spin = w->profile.top_spin;
+
+	if (!(top_speed > 0.f) && !(top_spin > 0.f))
+		return;
+	BodyIDVector active;
+	w->system.GetActiveBodies(EBodyType::RigidBody, active);
+	BodyLockInterfaceNoLock const &locks = w->system.GetBodyLockInterfaceNoLock();
+	for (BodyID id : active)
+	{
+		BodyLockWrite lock(locks, id);
+		if (!lock.Succeeded() || !lock.GetBody().IsDynamic())
+			continue;
+		Body &body = lock.GetBody();
+		Vec3 linear = body.GetLinearVelocity(), angular = body.GetAngularVelocity();
+		if (top_speed > 0.f && linear.LengthSq() > top_speed * top_speed)
+			body.SetLinearVelocity(linear * (top_speed / linear.Length()));
+		if (top_spin > 0.f && angular.LengthSq() > top_spin * top_spin)
+			body.SetAngularVelocity(angular * (top_spin / angular.Length()));
+	}
 }
 
 /* after a step: the watched bodies' own sleep. Over 1, one still enough
@@ -1518,6 +1611,154 @@ void rukus_world_desc_init(struct rukus_world_desc *desc)
 	std::memset(desc, 0, sizeof(*desc));
 }
 
+/* a table's two layers kept apart, both ways */
+static void apart(struct rukus_profile *p, int a, int b)
+{
+	p->collides[a] &= ~(1u << b);
+	p->collides[b] &= ~(1u << a);
+}
+
+/* a layer that meets only those of mask (and they it) */
+static void only(struct rukus_profile *p, int layer, unsigned int mask, int layers)
+{
+	for (int other = 0; other < layers; other++)
+	{
+		if (!((mask >> other) & 1))
+			apart(p, layer, other);
+	}
+}
+
+#define BIT(n) (1u << (n))
+
+int rukus_profile_get(int title, struct rukus_profile *p)
+{
+	if (!p)
+		return 0;
+	const float wu = 3.048f;
+	struct rukus_profile made;
+	std::memset(&made, 0, sizeof(made));
+	made.title = title;
+	made.metres_per_unit = wu;
+	made.gravity = 4.1712594f * wu;
+	made.tick = 1.f / 30.f;
+	made.top_speed = 100.f * wu;
+	made.top_spin = 50.f;
+	made.tolerance = 0.0328f * wu;
+	made.combine_square_root = 1;
+	/* (the iterations and the stillness BirchWood's Halo 2 mode runs at:
+	the engine's sleep threshold doubled, 6 and 1 iterations) */
+	made.velocity_steps = 6;
+	made.position_steps = 1;
+	made.sleep_velocity = 0.06f;
+	made.sleep_time = 0.5f;
+	switch (title)
+	{
+	case RUKUS_TITLE_HALO2:
+	{
+		/* (BEHAVIOR-H2 1.2: everything meets everything but these) */
+		const int layers = RUKUS_H2_PHANTOM + 1;
+		for (int layer = 0; layer < layers; layer++)
+			made.collides[layer] = (1u << layers) - 1u;
+		for (int layer : { RUKUS_H2_BIPED, RUKUS_H2_CREATURE, RUKUS_H2_VEHICLE, RUKUS_H2_VEHICLE_NO_LEVEL })
+			apart(&made, RUKUS_H2_CRATE_SMALL, layer);
+		apart(&made, RUKUS_H2_CREATURE, RUKUS_H2_CREATURE);
+		apart(&made, RUKUS_H2_CREATURE, RUKUS_H2_BIPED);
+		for (int layer : { RUKUS_H2_BIPED, RUKUS_H2_CREATURE, RUKUS_H2_VEHICLE, RUKUS_H2_VEHICLE_NO_LEVEL,
+				RUKUS_H2_CRATE_SMALL, RUKUS_H2_CRATE_MEDIUM })
+			apart(&made, RUKUS_H2_DEAD, layer);
+		only(&made, RUKUS_H2_DEAD_AT_REST, BIT(RUKUS_H2_LEVEL), layers);
+		apart(&made, RUKUS_H2_MACHINE_NO_LEVEL, RUKUS_H2_LEVEL);
+		apart(&made, RUKUS_H2_VEHICLE_NO_LEVEL, RUKUS_H2_LEVEL);
+		apart(&made, RUKUS_H2_MACHINE_ANIMATED, RUKUS_H2_MACHINE_ANIMATED);
+		apart(&made, RUKUS_H2_MACHINE_ANIMATED, RUKUS_H2_LEVEL);
+		only(&made, RUKUS_H2_LEVEL_ONLY, BIT(RUKUS_H2_LEVEL) | BIT(RUKUS_H2_LEVEL_ONLY), layers);
+		/* (the level is one fixed body; phantoms see what moves) */
+		apart(&made, RUKUS_H2_LEVEL, RUKUS_H2_LEVEL);
+		apart(&made, RUKUS_H2_PHANTOM, RUKUS_H2_PHANTOM);
+		apart(&made, RUKUS_H2_PHANTOM, RUKUS_H2_LEVEL);
+		for (int layer = 0; layer < layers; layer++)
+			made.broad[layer] = layer == RUKUS_H2_LEVEL ? 0 : 1;
+		made.level_layer = RUKUS_H2_LEVEL;
+		made.phantom_layer = RUKUS_H2_PHANTOM;
+		made.biped_layer = RUKUS_H2_BIPED;
+		made.vehicle_layers = BIT(RUKUS_H2_VEHICLE) | BIT(RUKUS_H2_VEHICLE_NO_LEVEL);
+		/* (1.6: masses more than 16 to 1 apart evened out; 1.8: a biped
+		against a vehicle moving faster than 1 wu/s) */
+		made.mass_ratio = 16.f;
+		made.vehicle_throw_speed = 1.f * wu;
+		break;
+	}
+	case RUKUS_TITLE_HALO3:
+	{
+		/* (halo3-game-physics.md 4.2) */
+		const int layers = RUKUS_H3_PHANTOM + 1;
+		for (int layer = 0; layer < layers; layer++)
+			made.collides[layer] = (1u << layers) - 1u;
+		for (int layer : { RUKUS_H3_CRATE_SMALL, RUKUS_H3_CHARACTER, RUKUS_H3_BIPED, RUKUS_H3_VEHICLE, RUKUS_H3_GROUP_20,
+				RUKUS_H3_WEAPON })
+			apart(&made, RUKUS_H3_CRATE_SMALL, layer);
+		for (int layer : { RUKUS_H3_CHARACTER, RUKUS_H3_BIPED, RUKUS_H3_WEAPON })
+			apart(&made, RUKUS_H3_CHARACTER, layer);
+		only(&made, RUKUS_H3_DEAD,
+			BIT(RUKUS_H3_LEVEL) | BIT(RUKUS_H3_CRATE_LARGE) | BIT(RUKUS_H3_MACHINE) | BIT(RUKUS_H3_MACHINE_FLAGGED) |
+				BIT(RUKUS_H3_VEHICLE_FLAGGED),
+			layers);
+		only(&made, RUKUS_H3_JUST_DEAD,
+			BIT(RUKUS_H3_LEVEL) | BIT(RUKUS_H3_MACHINE) | BIT(RUKUS_H3_MACHINE_FLAGGED) | BIT(RUKUS_H3_VEHICLE_FLAGGED),
+			layers);
+		only(&made, RUKUS_H3_RAGDOLL, BIT(RUKUS_H3_LEVEL) | BIT(RUKUS_H3_MACHINE_FLAGGED) | BIT(RUKUS_H3_VEHICLE_FLAGGED),
+			layers);
+		only(&made, RUKUS_H3_RELAXED_BIPED, BIT(RUKUS_H3_LEVEL), layers);
+		for (int machine : { RUKUS_H3_MACHINE, RUKUS_H3_MACHINE_FLAGGED })
+			for (int other : { RUKUS_H3_LEVEL, RUKUS_H3_MACHINE, RUKUS_H3_MACHINE_FLAGGED })
+				apart(&made, machine, other);
+		for (int layer : { RUKUS_H3_WEAPON, RUKUS_H3_BIPED, RUKUS_H3_VEHICLE })
+			apart(&made, RUKUS_H3_WEAPON, layer);
+		{
+			unsigned int mask = BIT(RUKUS_H3_CRATE_MEDIUM) | BIT(RUKUS_H3_VEHICLE) | BIT(RUKUS_H3_VEHICLE_FLAGGED);
+			for (int layer = RUKUS_H3_CRATE_LARGE; layer <= RUKUS_H3_MACHINE_FLAGGED; layer++)
+				mask |= BIT(layer);
+			only(&made, RUKUS_H3_PROJECTILE_VOLUME, mask, layers);
+		}
+		only(&made, RUKUS_H3_PROXY, BIT(RUKUS_H3_DEBRIS_LARGE), layers);
+		only(&made, RUKUS_H3_DEBRIS_SMALL, BIT(RUKUS_H3_DEFAULT), layers);
+		only(&made, RUKUS_H3_GROUP_23, BIT(RUKUS_H3_LEVEL) | BIT(RUKUS_H3_GROUP_23) | BIT(RUKUS_H3_VEHICLE_FLAGGED), layers);
+		apart(&made, RUKUS_H3_LEVEL, RUKUS_H3_LEVEL);
+		apart(&made, RUKUS_H3_PHANTOM, RUKUS_H3_PHANTOM);
+		apart(&made, RUKUS_H3_PHANTOM, RUKUS_H3_LEVEL);
+		for (int layer = 0; layer < layers; layer++)
+			made.broad[layer] = layer == RUKUS_H3_LEVEL ? 0 : 1;
+		made.level_layer = RUKUS_H3_LEVEL;
+		made.phantom_layer = RUKUS_H3_PHANTOM;
+		made.biped_layer = RUKUS_H3_BIPED;
+		made.vehicle_layers = BIT(RUKUS_H3_VEHICLE) | BIT(RUKUS_H3_VEHICLE_FLAGGED);
+		/* (Halo 3's mass rule and vehicle rule are not on its page: off
+		until known) */
+		break;
+	}
+	default:
+		return 0;
+	}
+	*p = made;
+	return 1;
+}
+
+#undef BIT
+
+void rukus_world_desc_from_profile(struct rukus_world_desc *desc, struct rukus_profile const *profile)
+{
+	if (!desc || !profile)
+		return;
+	std::memcpy(desc->collides, profile->collides, sizeof(desc->collides));
+	std::memcpy(desc->broad, profile->broad, sizeof(desc->broad));
+	desc->gravity[0] = desc->gravity[1] = desc->gravity[2] = 0.f;
+	desc->velocity_steps = profile->velocity_steps;
+	desc->position_steps = profile->position_steps;
+	desc->sleep_velocity = profile->sleep_velocity;
+	desc->sleep_time = profile->sleep_time;
+	desc->profile = profile;
+}
+
 rukus_world *rukus_world_create(struct rukus_world_desc const *desc)
 {
 	if (!initialized || !desc || desc->max_bodies <= 0)
@@ -1542,6 +1783,11 @@ rukus_world *rukus_world_create(struct rukus_world_desc const *desc)
 	w->callback_context = desc->contact_context;
 	w->allow = desc->allow;
 	w->allow_context = desc->allow_context;
+	if (desc->profile)
+	{
+		w->has_profile = true;
+		w->profile = *desc->profile;
+	}
 	w->contact_listener.world = w;
 	w->activation_listener.world = w;
 	w->system.Init((uint)desc->max_bodies, 0, desc->max_body_pairs > 0 ? (uint)desc->max_body_pairs : 4096,
@@ -1601,6 +1847,8 @@ void rukus_world_step(rukus_world *world, float dt, int collision_steps)
 	if (!w)
 		return;
 	w->kept.clear();
+	if (w->has_profile)
+		profile_caps(w);
 	w->stepping = true;
 	w->system.Update(dt, collision_steps > 0 ? collision_steps : 1, &w->temporary, &w->jobs);
 	pairs_settle(w);
