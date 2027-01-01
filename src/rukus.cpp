@@ -30,6 +30,10 @@ SPDX-License-Identifier: MIT
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseQuery.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -1003,6 +1007,79 @@ Vec3 square_to(Vec3Arg axis, Vec3Arg normal)
 	return out.LengthSq() > 1.0e-12f ? out.Normalized() : axis.GetNormalizedPerpendicular();
 }
 
+/* ---------- queries */
+
+class query_layers final : public ObjectLayerFilter
+{
+public:
+	unsigned int layers = 0;
+	bool ShouldCollide(ObjectLayer layer) const override
+	{
+		return layers == 0 || (layer < 32 && ((layers >> layer) & 1));
+	}
+};
+
+class query_bodies final : public BodyFilter
+{
+public:
+	BodyID ignore;
+	unsigned int ignore_system_group = 0;
+	bool phantoms = false;
+	bool ShouldCollide(const BodyID &id) const override { return id != ignore; }
+	bool ShouldCollideLocked(const Body &body) const override
+	{
+		if (!phantoms && body.IsSensor())
+			return false;
+		CollisionGroup::GroupID group = body.GetCollisionGroup().GetGroupID();
+		return ignore_system_group == 0 || (group & RIG_GROUP) || group != ignore_system_group;
+	}
+};
+
+class only_body final : public BodyFilter
+{
+public:
+	BodyID body;
+	bool ShouldCollide(const BodyID &id) const override { return id == body; }
+};
+
+struct query
+{
+	query_layers layers;
+	query_bodies bodies;
+
+	query(world_state const *w, struct rukus_query_filter const *filter)
+	{
+		if (!filter)
+			return;
+		layers.layers = filter->layers;
+		bodies.ignore = body_id(w, filter->ignore_body);
+		bodies.ignore_system_group = filter->ignore_system_group;
+		bodies.phantoms = filter->phantoms != 0;
+	}
+};
+
+/* a hit told: the body's number, user value, surface and normal there */
+void hit_of(world_state *w, BodyID id, SubShapeID part, RVec3Arg point, Vec3Arg normal_in, bool surface_normal,
+	float fraction, struct rukus_hit *hit)
+{
+	hit->fraction = fraction;
+	store(Vec3(point), hit->point);
+	hit->body = number_of(w, id);
+	hit->user = 0;
+	hit->surface = 0;
+	Vec3 normal = normal_in;
+	BodyLockRead lock(w->system.GetBodyLockInterfaceNoLock(), id);
+	if (lock.Succeeded())
+	{
+		const Body &body = lock.GetBody();
+		hit->user = (unsigned int)(body.GetUserData() & USER_MASK);
+		hit->surface = surface_of(body, part);
+		if (surface_normal)
+			normal = body.GetWorldSpaceSurfaceNormal(part, point);
+	}
+	store(normal.NormalizedOr(Vec3::sAxisZ()), hit->normal);
+}
+
 }
 
 extern "C" {
@@ -1593,11 +1670,9 @@ int rukus_world_active_bodies(rukus_world const *world)
 
 float rukus_world_ray(rukus_world *world, float const origin[3], float const direction[3])
 {
-	if (!world)
-		return -1.f;
-	RRayCast ray { RVec3(vec(origin)), vec(direction) };
-	RayCastResult hit;
-	return state(world)->system.GetNarrowPhaseQuery().CastRay(ray, hit) ? hit.mFraction : -1.f;
+	struct rukus_hit hit;
+
+	return rukus_world_ray_hit(world, origin, direction, nullptr, &hit) ? hit.fraction : -1.f;
 }
 
 /* ---------- bodies */
@@ -2221,6 +2296,145 @@ int rukus_phantom_overlaps(rukus_world *world, int phantom, int *bodies, int mos
 		count++;
 	}
 	return count;
+}
+
+void rukus_query_filter_init(struct rukus_query_filter *filter)
+{
+	std::memset(filter, 0, sizeof(*filter));
+	filter->ignore_body = -1;
+}
+
+int rukus_world_ray_hit(rukus_world *world, float const origin[3], float const direction[3],
+	struct rukus_query_filter const *filter, struct rukus_hit *hit)
+{
+	world_state *w = state(world);
+
+	if (!w || !hit)
+		return 0;
+	query q(w, filter);
+	RRayCast ray { RVec3(vec(origin)), vec(direction) };
+	RayCastResult found;
+	if (!w->system.GetNarrowPhaseQuery().CastRay(ray, found, {}, q.layers, q.bodies))
+		return 0;
+	hit_of(w, found.mBodyID, found.mSubShapeID2, ray.GetPointOnRay(found.mFraction), Vec3::sZero(), true,
+		found.mFraction, hit);
+	return 1;
+}
+
+int rukus_world_cast(rukus_world *world, rukus_shape const *shape, float const position[3], float const rotation[4],
+	float const direction[3], struct rukus_query_filter const *filter, struct rukus_hit *hit)
+{
+	world_state *w = state(world);
+
+	if (!w || !shape || !hit)
+		return 0;
+	query q(w, filter);
+	RShapeCast cast = RShapeCast::sFromWorldTransform(shape_of(shape), Vec3::sOne(),
+		RMat44::sRotationTranslation(quat(rotation), RVec3(vec(position))), vec(direction));
+	ShapeCastSettings settings;
+	settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+	ClosestHitCollisionCollector<CastShapeCollector> collector;
+	w->system.GetNarrowPhaseQuery().CastShape(cast, settings, RVec3::sZero(), collector, {}, q.layers, q.bodies);
+	if (!collector.HadHit())
+		return 0;
+	ShapeCastResult const &found = collector.mHit;
+	/* (the axis points into what was hit: the normal out of it is its
+	reverse) */
+	hit_of(w, found.mBodyID2, found.mSubShapeID2, RVec3(found.mContactPointOn2), -found.mPenetrationAxis, false,
+		found.mFraction, hit);
+	return 1;
+}
+
+int rukus_world_overlap(rukus_world *world, rukus_shape const *shape, float const position[3], float const rotation[4],
+	struct rukus_query_filter const *filter, int *bodies, int most)
+{
+	world_state *w = state(world);
+
+	if (!w || !shape)
+		return 0;
+	query q(w, filter);
+	CollideShapeSettings settings;
+	settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+	AllHitCollisionCollector<CollideShapeCollector> collector;
+	RMat44 at = RMat44::sRotationTranslation(quat(rotation), RVec3(vec(position)));
+	/* (the shape's frame is its origin; the engine wants its centre of
+	mass) */
+	at = at.PreTranslated(shape_of(shape)->GetCenterOfMass());
+	w->system.GetNarrowPhaseQuery().CollideShape(shape_of(shape), Vec3::sOne(), at, settings, RVec3::sZero(), collector,
+		{}, q.layers, q.bodies);
+	Array<int> seen;
+	for (CollideShapeResult const &found : collector.mHits)
+	{
+		int number = number_of(w, found.mBodyID2);
+		if (number >= 0 && std::find(seen.begin(), seen.end(), number) == seen.end())
+			seen.push_back(number);
+	}
+	std::sort(seen.begin(), seen.end());
+	for (size_t index = 0; index < seen.size() && (int)index < most && bodies; index++)
+		bodies[index] = seen[index];
+	return (int)seen.size();
+}
+
+int rukus_world_bodies_in_box(rukus_world *world, float const low[3], float const high[3],
+	struct rukus_query_filter const *filter, int *bodies, int most, int wake)
+{
+	world_state *w = state(world);
+
+	if (!w)
+		return 0;
+	query q(w, filter);
+	AllHitCollisionCollector<CollideShapeBodyCollector> collector;
+	w->system.GetBroadPhaseQuery().CollideAABox(AABox(vec(low), vec(high)), collector, {}, q.layers);
+	BodyLockInterfaceNoLock const &locks = w->system.GetBodyLockInterfaceNoLock();
+	Array<int> seen;
+	Array<BodyID> to_wake;
+	for (BodyID id : collector.mHits)
+	{
+		if (!q.bodies.ShouldCollide(id))
+			continue;
+		BodyLockRead lock(locks, id);
+		if (!lock.Succeeded() || !q.bodies.ShouldCollideLocked(lock.GetBody()))
+			continue;
+		int number = number_of(w, id);
+		if (number < 0)
+			continue;
+		seen.push_back(number);
+		if (wake && lock.GetBody().IsDynamic())
+			to_wake.push_back(id);
+	}
+	BodyInterface &all = w->system.GetBodyInterfaceNoLock();
+	for (BodyID id : to_wake)
+		all.ActivateBody(id);
+	std::sort(seen.begin(), seen.end());
+	for (size_t index = 0; index < seen.size() && (int)index < most && bodies; index++)
+		bodies[index] = seen[index];
+	return (int)seen.size();
+}
+
+float rukus_body_closest(rukus_world *world, int body_a, int body_b, float most, float point_a[3], float point_b[3])
+{
+	world_state *w = state(world);
+	BodyID a = body_id(w, body_a), b = body_id(w, body_b);
+
+	if (a.IsInvalid() || b.IsInvalid() || a == b)
+		return most + 1.f;
+	TransformedShape shape_a = w->system.GetBodyInterfaceNoLock().GetTransformedShape(a);
+	CollideShapeSettings settings;
+	settings.mMaxSeparationDistance = std::max(0.f, most);
+	settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+	ClosestHitCollisionCollector<CollideShapeCollector> collector;
+	only_body only_b;
+	only_b.body = b;
+	w->system.GetNarrowPhaseQuery().CollideShape(shape_a.mShape, shape_a.GetShapeScale(),
+		shape_a.GetCenterOfMassTransform(), settings, RVec3::sZero(), collector, {}, {}, only_b);
+	if (!collector.HadHit())
+		return most + 1.f;
+	CollideShapeResult const &found = collector.mHit;
+	if (point_a)
+		store(Vec3(found.mContactPointOn1), point_a);
+	if (point_b)
+		store(Vec3(found.mContactPointOn2), point_b);
+	return -found.mPenetrationDepth;
 }
 
 int rukus_body_contacts(rukus_world *world, int body, struct rukus_body_contact *contacts, int most)
