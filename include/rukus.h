@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define RUKUS_VERSION_MAJOR 0
-#define RUKUS_VERSION_MINOR 2
+#define RUKUS_VERSION_MINOR 3
 
 typedef struct rukus_world rukus_world;
 typedef struct rukus_shape rukus_shape;
@@ -125,6 +125,9 @@ struct rukus_mesh_options
 	int piece_triangles;
 	int (*stop)(void *context);
 	void *context;
+	/* (NULL none) each triangle's key, the game's number for its surface,
+	which a contact on it reports (rukus_body_info.surface) */
+	unsigned int const *surface;
 };
 rukus_shape *rukus_shape_mesh(float const *vertices, int vertex_count, int const *triangles, int triangle_count,
 	struct rukus_mesh_options const *options);
@@ -137,6 +140,13 @@ void rukus_shape_center_of_mass(rukus_shape const *shape, float center[3]);
 /* the shape's inertia (about its centre of mass) at mass, from its volume */
 void rukus_shape_inertia(rukus_shape const *shape, float mass, float inertia[9]);
 void rukus_shape_release(rukus_shape *shape);
+/* a shape's key: the game's number for it (a physics model's part, say),
+which a contact on it reports (rukus_body_info.surface). It is the leaf
+shape's: given a moved, turned or offset shape, the one inside takes it.
+Set it before the shape is put in a body; every body holding the shape
+sees it. (0 until set) */
+void rukus_shape_set_key(rukus_shape *shape, unsigned int key);
+unsigned int rukus_shape_key(rukus_shape const *shape);
 
 /* ---------- worlds
 
@@ -168,6 +178,10 @@ struct rukus_body_info
 	(rukus_shape_* material); has_material 0: the shape has none there */
 	int has_material;
 	struct rukus_material material;
+	/* the body's number; the key of the surface touched: a mesh triangle's
+	(rukus_mesh_options.surface) or the shape part's (rukus_shape_set_key) */
+	int body;
+	unsigned int surface;
 };
 
 struct rukus_contact
@@ -254,6 +268,9 @@ enum
 	/* the contact callback is given this body's shape materials
 	(rukus_body_info.material) */
 	RUKUS_BODY_SHAPE_MATERIALS = 1 << 6,
+	/* the body's contacts kept after each step (rukus_body_contacts), and
+	its pairs' beginnings and ends told (rukus_listener) */
+	RUKUS_BODY_KEEP_CONTACTS = 1 << 7,
 };
 
 struct rukus_body_desc
@@ -311,6 +328,56 @@ int rukus_body_active(rukus_world *world, int body);
 weight of the way (0..1) toward those that bring it there in dt, woken */
 void rukus_body_drive(rukus_world *world, int body, float const position[3], float const rotation[4], float dt,
 	float weight);
+
+/* ---------- contacts after the step
+
+A body made with RUKUS_BODY_KEEP_CONTACTS keeps the contacts of its last
+step, one for each pair of touching parts, until the next step. A body
+asleep, or not in the world, has none. */
+struct rukus_body_contact
+{
+	/* the other body (-1 none: never so today) and its user value */
+	int other;
+	unsigned int other_user;
+	/* the keys of the surfaces touched: this body's and the other's
+	(rukus_body_info.surface) */
+	unsigned int surface, other_surface;
+	/* 1: the pair of parts began touching in this step */
+	int added;
+	/* a point of the contact, on this body, and the normal out of the other
+	body toward this one */
+	float point[3], normal[3];
+	/* as rukus_contact's: > 0 overlapping; > 0 closing */
+	float depth, closing_speed;
+	/* what the pair's friction and restitution were, after the callback */
+	float friction, restitution;
+};
+
+/* the body's contacts of the last step into contacts, at most most: the
+number it had (more than most: the rest left out) */
+int rukus_body_contacts(rukus_world *world, int body, struct rukus_body_contact *contacts, int most);
+
+/* ---------- listeners
+
+Told after each step (rukus_world_step), on the caller's thread, in the
+order things happened; a listener may change the world. NULL: not told.
+- contact_added: two bodies began touching (their first pair of parts), at
+  least one of them with RUKUS_BODY_KEEP_CONTACTS; the contact as the
+  callback saw it (its closing speed the speed of the hit).
+- contact_removed: the same two stopped touching (their last pair of parts
+  apart, or one of them destroyed or taken out of the world).
+- body_removed: a body destroyed (rukus_body_destroy, a rig's with the
+  rig), told at once, not after the step. */
+struct rukus_listener
+{
+	void *context;
+	void (*contact_added)(void *context, struct rukus_contact const *contact);
+	void (*contact_removed)(void *context, int body_a, int body_b);
+	void (*body_removed)(void *context, int body, unsigned int user);
+};
+
+/* (NULL: none) the listener copied */
+void rukus_world_set_listener(rukus_world *world, struct rukus_listener const *listener);
 
 /* ---------- ragdoll rigs
 

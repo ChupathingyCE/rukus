@@ -13,6 +13,7 @@ SPDX-License-Identifier: MIT
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/UnorderedMap.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
@@ -205,6 +206,8 @@ public:
 		report(a, b, manifold, settings, false);
 	}
 
+	void OnContactRemoved(const SubShapeIDPair &pair) override;
+
 private:
 	void report(const Body &a, const Body &b, const ContactManifold &manifold, ContactSettings &settings, bool added);
 };
@@ -247,6 +250,32 @@ struct body_slot
 	bool added;
 	/* (a rig's part: the rig destroys it) */
 	bool rig;
+	/* (RUKUS_BODY_KEEP_CONTACTS) */
+	bool keep_contacts;
+};
+
+/* a kept contact of the last step: body's, of rukus_body_contacts */
+struct kept_contact
+{
+	int body;
+	struct rukus_body_contact contact;
+};
+
+/* two bodies touching: the pairs of their parts touching. A pair whose
+contacts the engine dropped as it went to sleep is kept, dormant: asleep it
+is still touching, and waking, its contacts come back as the same pair's */
+struct pair_state
+{
+	int count = 0;
+	bool dormant = false;
+};
+
+/* a listener's news, held until the step is over */
+struct news
+{
+	enum { ADDED, REMOVED } kind;
+	struct rukus_contact contact;
+	int body_a, body_b;
 };
 
 /* the pairs of bodies a joint keeps from meeting: every joined body outside
@@ -302,6 +331,14 @@ struct world_state
 	Ref<joined_pairs> joined = new joined_pairs;
 	rukus_contact_callback callback = nullptr;
 	void *callback_context = nullptr;
+	/* (each body's number by its Jolt index) */
+	Array<int> numbers;
+	struct rukus_listener listener {};
+	bool stepping = false;
+	Array<kept_contact> kept;
+	/* the pairs of bodies touching, with a body keeping its contacts */
+	UnorderedMap<uint64, pair_state> pairs;
+	Array<news> held;
 };
 
 inline world_state *state(rukus_world *world) { return (world_state *)world; }
@@ -314,20 +351,117 @@ BodyID body_id(world_state const *w, int body)
 	return w->bodies[(size_t)body].id;
 }
 
-int keep(world_state *w, BodyID id, bool added, bool rig)
+int keep(world_state *w, BodyID id, bool added, bool rig, bool keep_contacts)
 {
 	body_slot slot;
 
 	slot.id = id;
 	slot.added = added;
 	slot.rig = rig;
+	slot.keep_contacts = keep_contacts;
 	w->bodies.push_back(slot);
-	return (int)w->bodies.size() - 1;
+	int number = (int)w->bodies.size() - 1;
+	if (w->numbers.size() <= id.GetIndex())
+		w->numbers.resize(id.GetIndex() + 1, -1);
+	w->numbers[id.GetIndex()] = number;
+	return number;
 }
 
-void body_info(const Body &body, const SubShapeID &part, struct rukus_body_info &info)
+/* a Jolt body's number, -1 none (gone) */
+int number_of(world_state const *w, BodyID id)
+{
+	if (id.IsInvalid() || id.GetIndex() >= w->numbers.size())
+		return -1;
+	int number = w->numbers[id.GetIndex()];
+	return number >= 0 && w->bodies[(size_t)number].id == id ? number : -1;
+}
+
+/* the key of a body's part: a mesh triangle's, else the leaf shape's */
+unsigned int surface_of(const Body &body, const SubShapeID &part)
+{
+	SubShapeID remainder;
+	const Shape *leaf = body.GetShape()->GetLeafShape(part, remainder);
+
+	if (!leaf)
+		return 0;
+	if (leaf->GetSubType() == EShapeSubType::Mesh)
+	{
+		const MeshShape *mesh = static_cast<const MeshShape *>(leaf);
+		uint32 key = mesh->GetTriangleUserData(remainder);
+		return key ? key : (unsigned int)leaf->GetUserData();
+	}
+	return (unsigned int)leaf->GetUserData();
+}
+
+inline uint64 pair_key(int a, int b)
+{
+	return a < b ? ((uint64)(uint32)a << 32) | (uint32)b : ((uint64)(uint32)b << 32) | (uint32)a;
+}
+
+/* news for the listener: held during a step, else told at once */
+void tell(world_state *w, news const &item)
+{
+	if (w->stepping)
+	{
+		w->held.push_back(item);
+		return;
+	}
+	if (item.kind == news::ADDED)
+	{
+		if (w->listener.contact_added)
+			w->listener.contact_added(w->listener.context, &item.contact);
+	}
+	else if (w->listener.contact_removed)
+		w->listener.contact_removed(w->listener.context, item.body_a, item.body_b);
+}
+
+/* a body going out of the world: its pairs told apart, its kept contacts
+dropped */
+void contacts_forget_body(world_state *w, int body)
+{
+	Array<uint64> gone;
+
+	for (auto const &pair : w->pairs)
+	{
+		if ((int)(uint32)(pair.first >> 32) == body || (int)(uint32)pair.first == body)
+			gone.push_back(pair.first);
+	}
+	for (uint64 key : gone)
+	{
+		w->pairs.erase(key);
+		news item {};
+		item.kind = news::REMOVED;
+		item.body_a = (int)(uint32)(key >> 32);
+		item.body_b = (int)(uint32)key;
+		tell(w, item);
+	}
+	for (size_t index = 0; index < w->kept.size();)
+	{
+		if (w->kept[index].body == body || w->kept[index].contact.other == body)
+		{
+			w->kept[index] = w->kept.back();
+			w->kept.pop_back();
+		}
+		else
+			index++;
+	}
+}
+
+/* a body destroyed: told to the listener */
+void tell_body_removed(world_state *w, int body, BodyID id)
+{
+	contacts_forget_body(w, body);
+	if (w->listener.body_removed)
+		w->listener.body_removed(w->listener.context, body,
+			(unsigned int)(w->system.GetBodyInterfaceNoLock().GetUserData(id) & 0xffffffffull));
+}
+
+void body_info(world_state const *w, const Body &body, const SubShapeID &part, struct rukus_body_info &info)
 {
 	uint64 user = body.GetUserData();
+
+	info.body = number_of(w, body.GetID());
+	info.surface = surface_of(body, part);
 
 	info.layer = (int)body.GetObjectLayer();
 	info.motion = body.IsStatic() ? RUKUS_STATIC : body.IsKinematic() ? RUKUS_KINEMATIC : RUKUS_DYNAMIC;
@@ -352,20 +486,122 @@ void body_info(const Body &body, const SubShapeID &part, struct rukus_body_info 
 void contacts::report(const Body &a, const Body &b, const ContactManifold &manifold, ContactSettings &settings,
 	bool added)
 {
-	if (!world || !world->callback)
+	if (!world)
+		return;
+	int number_a = number_of(world, a.GetID()), number_b = number_of(world, b.GetID());
+	bool keep_a = number_a >= 0 && world->bodies[(size_t)number_a].keep_contacts;
+	bool keep_b = number_b >= 0 && world->bodies[(size_t)number_b].keep_contacts;
+	if (!world->callback && !keep_a && !keep_b)
 		return;
 	struct rukus_contact contact;
 	RVec3 at = manifold.GetWorldSpaceContactPointOn1(0);
 
 	contact.added = added ? 1 : 0;
-	body_info(a, manifold.mSubShapeID1, contact.a);
-	body_info(b, manifold.mSubShapeID2, contact.b);
+	body_info(world, a, manifold.mSubShapeID1, contact.a);
+	body_info(world, b, manifold.mSubShapeID2, contact.b);
 	store(Vec3(at), contact.point);
 	store(manifold.mWorldSpaceNormal, contact.normal);
 	store(-manifold.mWorldSpaceNormal, contact.reversed_normal);
 	contact.closing_speed = (a.GetPointVelocity(at) - b.GetPointVelocity(at)).Dot(manifold.mWorldSpaceNormal);
 	contact.depth = manifold.mPenetrationDepth;
-	world->callback(world->callback_context, &contact, &settings.mCombinedFriction, &settings.mCombinedRestitution);
+	if (world->callback)
+		world->callback(world->callback_context, &contact, &settings.mCombinedFriction, &settings.mCombinedRestitution);
+	if (!keep_a && !keep_b)
+		return;
+	/* (new to the pair of bodies, or back from sleep) */
+	bool fresh = added;
+	if (added && contact.a.body >= 0 && contact.b.body >= 0)
+	{
+		auto found = world->pairs.try_emplace(pair_key(contact.a.body, contact.b.body), pair_state());
+		pair_state &pair = found.first->second;
+
+		if (pair.dormant)
+			fresh = false;
+		else if (pair.count == 0)
+		{
+			news item {};
+			item.kind = news::ADDED;
+			item.contact = contact;
+			tell(world, item);
+		}
+		pair.count++;
+	}
+	for (int side = 0; side < 2; side++)
+	{
+		if (!(side ? keep_b : keep_a))
+			continue;
+		struct rukus_body_info const &self = side ? contact.b : contact.a, &other = side ? contact.a : contact.b;
+		kept_contact item;
+
+		item.body = self.body;
+		item.contact.other = other.body;
+		item.contact.other_user = other.user;
+		item.contact.surface = self.surface;
+		item.contact.other_surface = other.surface;
+		item.contact.added = fresh ? 1 : 0;
+		/* (the point on b: a's moved along the normal by the depth) */
+		if (side)
+			store(Vec3(manifold.GetWorldSpaceContactPointOn2(0)), item.contact.point);
+		else
+			memcpy(item.contact.point, contact.point, sizeof(contact.point));
+		/* (the normal runs from a toward b: out of the other toward this one
+		is b's, the reverse a's) */
+		memcpy(item.contact.normal, side ? contact.normal : contact.reversed_normal, sizeof(contact.normal));
+		item.contact.depth = contact.depth;
+		item.contact.closing_speed = contact.closing_speed;
+		item.contact.friction = settings.mCombinedFriction;
+		item.contact.restitution = settings.mCombinedRestitution;
+		world->kept.push_back(item);
+	}
+}
+
+void contacts::OnContactRemoved(const SubShapeIDPair &pair)
+{
+	if (!world)
+		return;
+	int a = number_of(world, pair.GetBody1ID()), b = number_of(world, pair.GetBody2ID());
+	if (a < 0 || b < 0)
+		return;
+	auto found = world->pairs.find(pair_key(a, b));
+	if (found != world->pairs.end() && found->second.count > 0)
+		found->second.count--;
+	/* (the pair's last: apart, or asleep; pairs_settle tells which, after
+	the step) */
+}
+
+/* after a step: a pair with none of its parts touching is apart, told so,
+unless both its bodies are asleep (or one asleep, the other never awake):
+then it is dormant. A dormant pair with a body awake again and still no
+part touching is apart. */
+void pairs_settle(world_state *w)
+{
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	Array<uint64> apart;
+
+	for (auto &pair : w->pairs)
+	{
+		pair_state &state = pair.second;
+		if (state.count > 0)
+		{
+			state.dormant = false;
+			continue;
+		}
+		BodyID a = w->bodies[(size_t)(uint32)(pair.first >> 32)].id, b = w->bodies[(size_t)(uint32)pair.first].id;
+		bool awake = bodies.IsActive(a) || bodies.IsActive(b);
+		if (awake)
+			apart.push_back(pair.first);
+		else
+			state.dormant = true;
+	}
+	for (uint64 key : apart)
+	{
+		w->pairs.erase(key);
+		news item {};
+		item.kind = news::REMOVED;
+		item.body_a = (int)(uint32)(key >> 32);
+		item.body_b = (int)(uint32)key;
+		w->held.push_back(item);
+	}
 }
 
 Ragdoll *rig_of(world_state const *w, int rig)
@@ -646,7 +882,8 @@ rukus_shape *rukus_shape_mesh(float const *vertices, int vertex_count, int const
 				}
 				corner[c] = remap[(size_t)v];
 			}
-			list.push_back(IndexedTriangle((uint32)corner[0], (uint32)corner[1], (uint32)corner[2], 0));
+			list.push_back(IndexedTriangle((uint32)corner[0], (uint32)corner[1], (uint32)corner[2], 0,
+				options && options->surface ? options->surface[order[(size_t)k]] : 0));
 		}
 		/* (the remap made ready for the next piece) */
 		for (int k = piece.first; k < piece.second; k++)
@@ -656,6 +893,7 @@ rukus_shape *rukus_shape_mesh(float const *vertices, int vertex_count, int const
 				remap[(size_t)(t[c] >= 0 && t[c] < vertex_count ? t[c] : 0)] = -1;
 		}
 		MeshShapeSettings settings(std::move(points), std::move(list));
+		settings.mPerTriangleUserData = options && options->surface;
 		Shape::ShapeResult shape = settings.Create();
 		if (shape.HasError())
 		{
@@ -718,6 +956,31 @@ void rukus_shape_inertia(rukus_shape const *shape, float mass, float inertia[9])
 	for (int row = 0; row < 3; row++)
 		for (int column = 0; column < 3; column++)
 			inertia[3 * row + column] = own.mInertia(row, column);
+}
+
+/* (the leaf inside a moved, turned or offset shape) */
+static Shape *key_holder(rukus_shape const *shape)
+{
+	Shape const *at = shape_of(shape);
+
+	while (at && at->GetType() == EShapeType::Decorated)
+		at = static_cast<DecoratedShape const *>(at)->GetInnerShape();
+	return const_cast<Shape *>(at);
+}
+
+void rukus_shape_set_key(rukus_shape *shape, unsigned int key)
+{
+	Shape *holder = key_holder(shape);
+
+	if (holder)
+		holder->SetUserData(key);
+}
+
+unsigned int rukus_shape_key(rukus_shape const *shape)
+{
+	Shape const *holder = key_holder(shape);
+
+	return holder ? (unsigned int)holder->GetUserData() : 0;
 }
 
 void rukus_shape_release(rukus_shape *shape)
@@ -807,8 +1070,31 @@ void rukus_world_step(rukus_world *world, float dt, int collision_steps)
 {
 	world_state *w = state(world);
 
-	if (w)
-		w->system.Update(dt, collision_steps > 0 ? collision_steps : 1, &w->temporary, &w->jobs);
+	if (!w)
+		return;
+	w->kept.clear();
+	w->stepping = true;
+	w->system.Update(dt, collision_steps > 0 ? collision_steps : 1, &w->temporary, &w->jobs);
+	pairs_settle(w);
+	w->stepping = false;
+	/* (the news told: a listener may change the world, and so add news of
+	its own, told at once) */
+	Array<news> held;
+	std::swap(held, w->held);
+	for (news const &item : held)
+		tell(w, item);
+}
+
+void rukus_world_set_listener(rukus_world *world, struct rukus_listener const *listener)
+{
+	world_state *w = state(world);
+
+	if (!w)
+		return;
+	if (listener)
+		w->listener = *listener;
+	else
+		w->listener = rukus_listener {};
 }
 
 void rukus_world_optimize(rukus_world *world)
@@ -920,7 +1206,7 @@ int rukus_body_create(rukus_world *world, struct rukus_body_desc const *desc)
 		log_line("no body (%d of at most %d)", (int)w->system.GetNumBodies(), (int)w->system.GetMaxBodies());
 		return -1;
 	}
-	return keep(w, id, add, false);
+	return keep(w, id, add, false, (desc->flags & RUKUS_BODY_KEEP_CONTACTS) != 0);
 }
 
 void rukus_body_destroy(rukus_world *world, int body)
@@ -931,6 +1217,7 @@ void rukus_body_destroy(rukus_world *world, int body)
 	if (id.IsInvalid() || w->bodies[(size_t)body].rig)
 		return;
 	joints_drop_of_body(w, body);
+	tell_body_removed(w, body, id);
 	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
 	if (w->bodies[(size_t)body].added)
 		bodies.RemoveBody(id);
@@ -949,7 +1236,10 @@ void rukus_body_set_enabled(rukus_world *world, int body, int enabled)
 	if (enabled)
 		w->system.GetBodyInterfaceNoLock().AddBody(id, EActivation::DontActivate);
 	else
+	{
+		contacts_forget_body(w, body);
 		w->system.GetBodyInterfaceNoLock().RemoveBody(id);
+	}
 	w->bodies[(size_t)body].added = enabled != 0;
 }
 
@@ -1139,6 +1429,24 @@ void rukus_body_drive(rukus_world *world, int body, float const position[3], flo
 	bodies.ActivateBody(id);
 }
 
+int rukus_body_contacts(rukus_world *world, int body, struct rukus_body_contact *contacts, int most)
+{
+	world_state *w = state(world);
+	int count = 0;
+
+	if (!w)
+		return 0;
+	for (kept_contact const &item : w->kept)
+	{
+		if (item.body != body)
+			continue;
+		if (contacts && count < most)
+			contacts[count] = item.contact;
+		count++;
+	}
+	return count;
+}
+
 /* ---------- ragdoll rigs */
 
 int rukus_rig_create(rukus_world *world, struct rukus_rig_desc const *desc)
@@ -1286,7 +1594,7 @@ int rukus_rig_create(rukus_world *world, struct rukus_rig_desc const *desc)
 	{
 		BodyID id = ragdoll->GetBodyID(part);
 		bodies.SetLinearAndAngularVelocity(id, vec(in[part].velocity), vec(in[part].angular_velocity));
-		numbers.push_back(keep(w, id, true, true));
+		numbers.push_back(keep(w, id, true, true, (in[part].flags & RUKUS_BODY_KEEP_CONTACTS) != 0));
 	}
 	for (size_t slot = 0; slot < w->rigs.size(); slot++)
 	{
@@ -1310,7 +1618,10 @@ void rukus_rig_destroy(rukus_world *world, int rig)
 	if (!r)
 		return;
 	for (int number : w->rig_bodies[(size_t)rig])
+	{
 		joints_drop_of_body(w, number);
+		tell_body_removed(w, number, w->bodies[(size_t)number].id);
+	}
 	r->RemoveFromPhysicsSystem();
 	for (int number : w->rig_bodies[(size_t)rig])
 	{
