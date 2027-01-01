@@ -101,6 +101,51 @@ rukus_shape *rukus_shape_cylinder(float half_height, float radius, float convex_
 solid: too few, or all in a plane, and none is made) */
 rukus_shape *rukus_shape_hull(float const *points, int point_count, float convex_radius,
 	struct rukus_material const *material);
+/* several spheres as one (a dead biped's): centres x y z each, a radius
+each */
+rukus_shape *rukus_shape_spheres(float const *centres, float const *radii, int count,
+	struct rukus_material const *material);
+
+/* ---------- a physics model's shapes
+
+A body's shape as a game's physics model gives it: parts of four kinds,
+each with its own material and key, in the body's frame. What each reads:
+- RUKUS_MODEL_SPHERE: a, its centre; radius.
+- RUKUS_MODEL_PILL: a and b, the ends of its middle segment; radius (ends
+  closer than 1e-4: a sphere).
+- RUKUS_MODEL_BOX: a rounded box: half, the half extents of its core;
+  radius, the rounding around it (the solid reaches half + radius); placed
+  at position, turned by rotation.
+- RUKUS_MODEL_HULL: points (point_count of them, x y z each, 4 or more),
+  the outside of a convex solid; radius its rounding, taken inside it (0:
+  0.02 m).
+Parts of no size, or a hull of too few points, are left out. */
+enum
+{
+	RUKUS_MODEL_SPHERE = 0,
+	RUKUS_MODEL_PILL,
+	RUKUS_MODEL_BOX,
+	RUKUS_MODEL_HULL,
+};
+
+struct rukus_model_shape
+{
+	int type;
+	float radius;
+	float a[3], b[3];
+	float half[3], position[3], rotation[4];
+	float const *points;
+	int point_count;
+	struct rukus_material material;
+	/* (rukus_shape_set_key) */
+	unsigned int key;
+};
+
+/* the parts as one shape (one part: itself, moved and turned if need be;
+more: a compound), its centre of mass moved to center_of_mass (NULL: the
+shape's own); NULL none made (no part left) */
+rukus_shape *rukus_shape_model(struct rukus_model_shape const *parts, int count, float const center_of_mass[3]);
+
 /* shape moved to position and turned by rotation in the new shape's frame */
 rukus_shape *rukus_shape_transformed(rukus_shape *shape, float const position[3], float const rotation[4]);
 
@@ -253,8 +298,10 @@ float rukus_world_ray(rukus_world *world, float const origin[3], float const dir
 enum
 {
 	RUKUS_STATIC = 0,
+	/* moved by the game (an animation): it pushes, nothing pushes it */
 	RUKUS_KINEMATIC,
 	RUKUS_DYNAMIC,
+	RUKUS_KEYFRAMED = RUKUS_KINEMATIC,
 };
 
 enum
@@ -285,6 +332,8 @@ enum
 	/* the body's contacts kept after each step (rukus_body_contacts), and
 	its pairs' beginnings and ends told (rukus_listener) */
 	RUKUS_BODY_KEEP_CONTACTS = 1 << 7,
+	/* (a moving body) it never turns: a living biped's pill */
+	RUKUS_BODY_NO_TURNING = 1 << 8,
 };
 
 struct rukus_body_desc
@@ -297,8 +346,8 @@ struct rukus_body_desc
 	float friction, restitution;
 	float linear_damping, angular_damping;
 	float gravity_factor;
-	/* (0: the engine's 500) */
-	float max_linear_velocity;
+	/* (0: the engine's 500 m/s, and a quarter turn a step) */
+	float max_linear_velocity, max_angular_velocity;
 	int mass_mode;
 	float mass;
 	float inertia[9];
@@ -329,9 +378,18 @@ the quaternions' difference) of there, it is not moved and its velocity
 stops, so it may sleep (0 and 0: always moved). */
 void rukus_body_move_kinematic(rukus_world *world, int body, float const position[3], float const rotation[4],
 	float dt, float settle_distance, float settle_rotation);
-/* (either may be NULL) */
+/* (either may be NULL: that one not read, or not changed) */
 void rukus_body_get_velocity(rukus_world *world, int body, float linear[3], float angular[3]);
 void rukus_body_set_velocity(rukus_world *world, int body, float const linear[3], float const angular[3]);
+/* the velocity of the body's point at point (the world's) */
+void rukus_body_point_velocity(rukus_world *world, int body, float const point[3], float velocity[3]);
+/* a moving body's velocity changed by change at point (NULL: the centre of
+mass), whatever its mass: the push the game gives (it turns the body too,
+by its inertia), woken */
+void rukus_body_add_velocity_at(rukus_world *world, int body, float const change[3], float const point[3]);
+/* a force (N) at point (NULL: the centre of mass) for the next step only,
+woken */
+void rukus_body_add_force(rukus_world *world, int body, float const force[3], float const point[3]);
 /* the velocity changed by linear, the body woken */
 void rukus_body_add_velocity(rukus_world *world, int body, float const linear[3]);
 /* an impulse (mass x velocity) at point (NULL: the centre of mass) */
@@ -344,6 +402,17 @@ int rukus_body_layer(rukus_world *world, int body);
 void rukus_body_set_system_group(rukus_world *world, int body, unsigned int system_group);
 /* a dynamic body's mass; 0 any other */
 float rukus_body_mass(rukus_world *world, int body);
+/* RUKUS_STATIC, RUKUS_KEYFRAMED or RUKUS_DYNAMIC; -1 no body */
+int rukus_body_motion(rukus_world *world, int body);
+/* the centre of mass, the world's */
+void rukus_body_center_of_mass(rukus_world *world, int body, float center[3]);
+/* a moving body's inverse inertia in the world's frame (3x3, row major);
+zeros any other */
+void rukus_body_inverse_inertia(rukus_world *world, int body, float inverse[9]);
+/* the world's box around the body */
+void rukus_body_bounds(rukus_world *world, int body, float low[3], float high[3]);
+unsigned int rukus_body_user(rukus_world *world, int body);
+void rukus_body_set_user(rukus_world *world, int body, unsigned int user);
 void rukus_body_activate(rukus_world *world, int body);
 void rukus_body_deactivate(rukus_world *world, int body);
 int rukus_body_active(rukus_world *world, int body);
