@@ -468,6 +468,38 @@ struct rukus_body_contact
 number it had (more than most: the rest left out) */
 int rukus_body_contacts(rukus_world *world, int body, struct rukus_body_contact *contacts, int most);
 
+/* ---------- phantoms
+
+A phantom is a volume that pushes nothing and knows what is inside it: a
+gravity lift, a man cannon, a holding volume. It is a body (its number one
+of the world's bodies: moved with rukus_body_set_transform or
+rukus_body_move_kinematic, gone with rukus_body_destroy) that never sleeps
+and meets the layers its layer's mask has (those layers' masks must have
+its bit too), asleep or awake; never the level's fixed bodies, nor another
+phantom. How it pushes what is inside it is the game's to do, on their
+velocities. */
+struct rukus_phantom_desc
+{
+	/* the volume: shape, or (shape NULL) the box low..high, placed at
+	position and turned by rotation */
+	rukus_shape *shape;
+	float low[3], high[3];
+	float position[3], rotation[4];
+	int layer;
+	unsigned int user;
+	/* (0 none) never sees a body of the same system group */
+	unsigned int system_group;
+};
+
+/* a desc of a box phantom at the origin, turned by nothing */
+void rukus_phantom_desc_init(struct rukus_phantom_desc *desc);
+/* the phantom's body, -1 none */
+int rukus_phantom_create(rukus_world *world, struct rukus_phantom_desc const *desc);
+int rukus_body_is_phantom(rukus_world const *world, int body);
+/* the bodies inside the phantom after the last step into bodies, at most
+most, in the order they came in: how many there are */
+int rukus_phantom_overlaps(rukus_world *world, int phantom, int *bodies, int most);
+
 /* ---------- listeners
 
 Told after each step (rukus_world_step), on the caller's thread, in the
@@ -480,7 +512,10 @@ order things happened; a listener may change the world. NULL: not told.
 - body_removed: a body destroyed (rukus_body_destroy, a rig's with the
   rig), told at once, not after the step.
 - activation: a moving body woke (awake 1) or went to sleep (0); one woken
-  or put to sleep between steps is told after the next step. */
+  or put to sleep between steps is told after the next step.
+- phantom_enter, phantom_leave: a body came into a phantom (its first part
+  touching), or left it (its last apart, or destroyed, or taken out of the
+  world: told at once then). */
 struct rukus_listener
 {
 	void *context;
@@ -488,6 +523,8 @@ struct rukus_listener
 	void (*contact_removed)(void *context, int body_a, int body_b);
 	void (*body_removed)(void *context, int body, unsigned int user);
 	void (*activation)(void *context, int body, unsigned int user, int awake);
+	void (*phantom_enter)(void *context, int phantom, int body);
+	void (*phantom_leave)(void *context, int phantom, int body);
 };
 
 /* (NULL: none) the listener copied */
