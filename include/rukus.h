@@ -552,6 +552,11 @@ enum
 	RUKUS_JOINT_BALL,
 	RUKUS_JOINT_SPRING,
 	RUKUS_JOINT_SLIDER,
+	RUKUS_JOINT_LIMITED_HINGE,
+	RUKUS_JOINT_RAGDOLL,
+	/* (the names the games' tags use) */
+	RUKUS_JOINT_STIFF_SPRING = RUKUS_JOINT_SPRING,
+	RUKUS_JOINT_PRISMATIC = RUKUS_JOINT_SLIDER,
 };
 
 struct rukus_rig_part
@@ -610,9 +615,17 @@ place is pulled to it as the world steps.
 - RUKUS_JOINT_SPRING: the pivots kept limits[0] to limits[1] apart (the same
   twice: a rod). frequency > 0: held softly, a spring of that many turns a
   second and that damping ratio; 0: stiff.
-- RUKUS_JOINT_SLIDER: slides along axis without turning; limited: between
-  limits[0] and limits[1] along it from where the pivots meet, b's place
-  from a's (the range must hold 0). friction N.
+- RUKUS_JOINT_SLIDER (PRISMATIC): slides along axis without turning;
+  limited: between limits[0] and limits[1] along it from where the pivots
+  meet, b's place from a's (the range must hold 0). friction N.
+- RUKUS_JOINT_LIMITED_HINGE: a hinge always limited, between limits[0] and
+  limits[1] radians.
+- RUKUS_JOINT_RAGDOLL: a ragdoll's joint from its tag's angles, radians:
+  the twist about forward between limits[0] and limits[1]; a cone of
+  limits[2] that the forward may swing in; a plane range of limits[3] to
+  limits[4] for the swing about up. Held as a swing-twist pyramid: about
+  left within the cone, about up within the plane range and the cone.
+  friction N m.
 The two bodies do not meet each other while joined, unless collide is set.
 A joint is an int, >= 0; -1 none made. It goes with either of its bodies
 (rukus_body_destroy); a rig's part may be joined, and its joint goes with
@@ -630,6 +643,9 @@ struct rukus_joint_desc
 	int collide;
 	/* the solver's iterations for this joint (0: the world's) */
 	int velocity_steps, position_steps;
+	/* (body_b -1) the world's side pinned where a's is as it is made:
+	pivot_b, axis_b and normal_b not read */
+	int pin;
 };
 
 /* a desc of a ball joint to the world at the origin: axes X, normals Y */
@@ -643,6 +659,16 @@ int rukus_joint_enabled(rukus_world const *world, int joint);
 from a's (a body hung from the world as a: the world's from the body's);
 0 any other */
 float rukus_joint_position(rukus_world const *world, int joint);
+int rukus_joint_kind(rukus_world const *world, int joint);
+/* the joint's two bodies (b -1: the world) */
+void rukus_joint_bodies(rukus_world const *world, int joint, int *body_a, int *body_b);
+/* where its pivots are now, the world's, on a and on b */
+void rukus_joint_pivots(rukus_world *world, int joint, float pivot_a[3], float pivot_b[3]);
+/* its angle limits and its friction as made, times limit_scale and
+friction_scale (1 and 1: as made): a ragdoll that starts loose and
+stiffens. Angles are held within half a turn each way; a spring's lengths
+and a slider's range are not scaled. */
+void rukus_joint_scale(rukus_world *world, int joint, float limit_scale, float friction_scale);
 
 #ifdef __cplusplus
 }
