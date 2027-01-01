@@ -291,8 +291,57 @@ int rukus_world_body_count(rukus_world const *world);
 int rukus_world_max_bodies(rukus_world const *world);
 int rukus_world_active_bodies(rukus_world const *world);
 /* a ray from origin along direction (its length the ray's) against every
-body: the fraction of it to the first hit, -1 none */
+body but the phantoms: the fraction of it to the first hit, -1 none */
 float rukus_world_ray(rukus_world *world, float const origin[3], float const direction[3]);
+
+/* ---------- queries
+
+What a query meets: bodies in the layers of layers (0: all), but not
+ignore_body, nor one of ignore_system_group (0: none), nor a phantom
+unless phantoms is set. Convex bodies are solid (a ray starting inside
+hits at 0); a mesh's triangles are hit from either side. */
+struct rukus_query_filter
+{
+	unsigned int layers;
+	int ignore_body;
+	unsigned int ignore_system_group;
+	int phantoms;
+};
+
+/* a filter that meets every body but the phantoms */
+void rukus_query_filter_init(struct rukus_query_filter *filter);
+
+/* the first thing a ray or a moving shape met: the fraction of its path,
+the point, the normal (out of what was hit), the body, its user value, and
+the surface key there */
+struct rukus_hit
+{
+	float fraction;
+	float point[3], normal[3];
+	int body;
+	unsigned int user, surface;
+};
+
+/* (filter NULL: rukus_query_filter_init's) 1 a hit, in hit; 0 none */
+int rukus_world_ray_hit(rukus_world *world, float const origin[3], float const direction[3],
+	struct rukus_query_filter const *filter, struct rukus_hit *hit);
+/* shape, placed at position and turned by rotation, moved along direction
+(its length the path's): 1 the first hit, in hit (the point on what was
+hit); 0 none. A shape already touching at the start hits at 0. */
+int rukus_world_cast(rukus_world *world, rukus_shape const *shape, float const position[3], float const rotation[4],
+	float const direction[3], struct rukus_query_filter const *filter, struct rukus_hit *hit);
+/* the bodies shape overlaps, placed so ("can I stand up here"), into
+bodies, at most most, each once: how many */
+int rukus_world_overlap(rukus_world *world, rukus_shape const *shape, float const position[3], float const rotation[4],
+	struct rukus_query_filter const *filter, int *bodies, int most);
+/* the bodies whose bounds touch the box low..high into bodies, at most most:
+how many; wake nonzero: each moving one woken (the level changed there) */
+int rukus_world_bodies_in_box(rukus_world *world, float const low[3], float const high[3],
+	struct rukus_query_filter const *filter, int *bodies, int most, int wake);
+/* the closest points of two bodies no further apart than most: their
+distance (< 0: overlapping that deep), the points on each; a body missing
+or further apart: a value over most, the points not set */
+float rukus_body_closest(rukus_world *world, int body_a, int body_b, float most, float point_a[3], float point_b[3]);
 
 /* ---------- bodies */
 enum
