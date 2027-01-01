@@ -1,9 +1,11 @@
 /*
 joints.c: rukus.h's joints from C: a hinged sign, a hanging lamp on a ball,
-a rod, a rail, a swing-twist, two joined bodies that do not meet, and what
-happens to a joint when its body goes. Z is up.
+a rod, a rail, a swing-twist, two joined bodies that do not meet, what
+happens to a joint when its body goes, the Warthog's bumper on a limited
+hinge (pinned, scaled loose), and a ragdoll's joint from its tag's angles.
+Z is up.
 
-SPDX-FileCopyrightText: 2026 Milenko x Horrible Dev
+SPDX-FileCopyrightText: 2026-2027 Milenko x Horrible Dev
 SPDX-License-Identifier: MIT
 */
 
@@ -367,18 +369,139 @@ static void joined_pair(void)
 	rukus_world_destroy(world);
 }
 
-int main(void)
+/* the Warthog's bumper (BEHAVIOR-H2 2.6): a limited hinge of -20 to 20
+degrees, pinned to the world where the bumper hangs. Struck, it flaps
+inside 20 degrees; scaled loose (as a ragdoll starts), it flaps further.
+Writes joints-bumper.csv (tick, angle) when given a folder. */
+static const char *folder = NULL;
+
+static float bumper_swing(float scale, FILE *strip)
+{
+	rukus_world *world = new_world();
+	int bumper = new_box(world, 0.05f, 0.6f, 0.3f, 30.f, 0.f, 0.f, 3.f);
+	struct rukus_joint_desc desc;
+	float kick[3] = { 25.f, 0.f, 0.f }, low[3] = { 0.f, 0.f, 2.7f }, most = 0.f;
+	float pivot_a[3], pivot_b[3];
+	int joint, tick, a, b;
+
+	rukus_joint_desc_init(&desc);
+	desc.kind = RUKUS_JOINT_LIMITED_HINGE;
+	desc.body_a = bumper;
+	desc.pivot_a[2] = 0.3f;
+	desc.axis_a[0] = 0.f, desc.axis_a[1] = 1.f;
+	desc.normal_a[1] = 0.f, desc.normal_a[2] = 1.f;
+	desc.pin = 1;
+	desc.limits[0] = -20.f * 3.14159265f / 180.f;
+	desc.limits[1] = 20.f * 3.14159265f / 180.f;
+	desc.friction = 2.f;
+	joint = rukus_joint_create(world, &desc);
+	CHECK(joint >= 0 && rukus_joint_kind(world, joint) == RUKUS_JOINT_LIMITED_HINGE, "the bumper's hinge");
+	rukus_joint_bodies(world, joint, &a, &b);
+	CHECK(a == bumper && b == -1, "its bodies: %d, %d", a, b);
+	rukus_joint_pivots(world, joint, pivot_a, pivot_b);
+	CHECK(fabsf(pivot_a[2] - 3.3f) < 1e-3f && distance(pivot_a, pivot_b) < 1e-3f, "pinned where it hangs: %.3f, %.4f",
+		pivot_a[2], distance(pivot_a, pivot_b));
+	if (scale != 1.f)
+		rukus_joint_scale(world, joint, scale, 1.f);
+	rukus_body_add_impulse(world, bumper, kick, low);
+	for (tick = 0; tick < 90; tick++)
+	{
+		float angle = rukus_joint_position(world, joint);
+
+		if (strip)
+			fprintf(strip, "%d,%.4f\n", tick, angle);
+		if (fabsf(angle) > most)
+			most = fabsf(angle);
+		rukus_world_step(world, TICK, 1);
+	}
+	rukus_world_destroy(world);
+	return most * 180.f / 3.14159265f;
+}
+
+static void bumper(void)
+{
+	FILE *strip = NULL;
+	float tight, loose;
+
+	if (folder)
+	{
+		char path[512];
+
+		snprintf(path, sizeof(path), "%s/joints-bumper.csv", folder);
+		strip = fopen(path, "w");
+		if (strip)
+			fprintf(strip, "tick,angle\n");
+	}
+	tight = bumper_swing(1.f, strip);
+	if (strip)
+		fclose(strip);
+	loose = bumper_swing(2.f, NULL);
+	printf("bumper: %.1f degrees at most, %.1f scaled loose\n", tight, loose);
+	CHECK(tight > 15.f && tight < 22.f, "inside 20 degrees: %.1f", tight);
+	CHECK(loose > tight + 5.f && loose < 44.f, "loose, further: %.1f", loose);
+}
+
+/* a ragdoll's joint from its tag's angles: a limb hung below its pivot,
+struck hard sideways, swings no further than its cone */
+static void ragdoll_joint(void)
+{
+	rukus_world *world = new_world();
+	int limb = new_box(world, 0.1f, 0.1f, 0.4f, 10.f, 0.f, 0.f, 3.6f);
+	struct rukus_joint_desc desc;
+	float kick[3] = { 0.f, 15.f, 0.f }, foot[3] = { 0.f, 0.f, 3.2f }, most = 0.f;
+	int joint, tick;
+
+	rukus_joint_desc_init(&desc);
+	desc.kind = RUKUS_JOINT_RAGDOLL;
+	desc.body_a = limb;
+	desc.pin = 1;
+	/* (forward along the limb, down from the pivot at its top) */
+	desc.pivot_a[2] = 0.4f;
+	desc.axis_a[0] = 0.f, desc.axis_a[2] = -1.f;
+	desc.normal_a[1] = 0.f, desc.normal_a[0] = 1.f;
+	desc.limits[0] = -0.3f;
+	desc.limits[1] = 0.3f;
+	desc.limits[2] = 0.5f;
+	desc.limits[3] = -0.4f;
+	desc.limits[4] = 0.4f;
+	desc.friction = 0.25f;
+	joint = rukus_joint_create(world, &desc);
+	CHECK(joint >= 0, "the ragdoll joint");
+	rukus_body_add_impulse(world, limb, kick, foot);
+	for (tick = 0; tick < 60; tick++)
+	{
+		float p[3], q[4], down_z;
+
+		rukus_world_step(world, TICK, 1);
+		rukus_body_get_transform(world, limb, p, q);
+		/* (the limb's own z in the world, against straight down) */
+		down_z = 1.f - 2.f * (q[0] * q[0] + q[1] * q[1]);
+		float swing = acosf(fminf(1.f, fmaxf(-1.f, down_z)));
+		if (swing > most)
+			most = swing;
+	}
+	printf("ragdoll joint: swung %.2f rad at most (cone 0.5)\n", most);
+	CHECK(most > 0.2f && most < 0.56f, "inside the cone: %.2f", most);
+	rukus_world_destroy(world);
+}
+
+int main(int count, char **arguments)
 {
 	struct rukus_hooks hooks = { 0 };
 
+	if (count > 1)
+		folder = arguments[1];
 	hooks.log = log_line;
 	CHECK(rukus_init(&hooks) == 1, "init");
+	CHECK(RUKUS_JOINT_STIFF_SPRING == RUKUS_JOINT_SPRING && RUKUS_JOINT_PRISMATIC == RUKUS_JOINT_SLIDER, "the tags' names");
 	hinged_sign();
 	hanging_lamp();
 	rod_and_spring();
 	rail();
 	swing_twist();
 	joined_pair();
+	bumper();
+	ragdoll_joint();
 	if (failures)
 	{
 		printf("%d failed\n", failures);

@@ -373,6 +373,10 @@ struct joint_slot
 {
 	Ref<TwoBodyConstraint> constraint;
 	int kind = RUKUS_JOINT_NONE;
+	/* (as made, for rukus_joint_scale: the angle limits, the friction) */
+	float limits[6] = {};
+	float friction = 0.f;
+	bool limited = false;
 	int body_a = -1, body_b = -1;
 	bool added = false;
 	bool apart = false;
@@ -2508,6 +2512,14 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 	RVec3 from_a = a->GetPosition(), from_b = desc->body_b >= 0 ? b->GetPosition() : RVec3::sZero();
 	RVec3 pivot_a = from_a + turn_a * vec(desc->pivot_a), pivot_b = from_b + turn_b * vec(desc->pivot_b);
 	Vec3 axis_a = turn_a * vec(desc->axis_a), axis_b = turn_b * vec(desc->axis_b);
+	Vec3 given_normal_b = turn_b * vec(desc->normal_b);
+	/* (pinned: the world's side where a's is now) */
+	if (desc->pin && desc->body_b < 0)
+	{
+		pivot_b = pivot_a;
+		axis_b = axis_a;
+		given_normal_b = turn_a * vec(desc->normal_a);
+	}
 	if (axis_a.LengthSq() < 1.0e-12f || axis_b.LengthSq() < 1.0e-12f)
 	{
 		log_line("joint: an axis of no length");
@@ -2516,12 +2528,34 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 	axis_a = axis_a.Normalized();
 	axis_b = axis_b.Normalized();
 	Vec3 normal_a = square_to(axis_a, turn_a * vec(desc->normal_a));
-	Vec3 normal_b = square_to(axis_b, turn_b * vec(desc->normal_b));
+	Vec3 normal_b = square_to(axis_b, given_normal_b);
 	uint velocity_steps = (uint)std::max(0, desc->velocity_steps);
 	uint position_steps = (uint)std::max(0, desc->position_steps);
 	Ref<TwoBodyConstraintSettings> made;
+	/* (a limited hinge is a hinge, limited; a ragdoll's joint a swing-twist
+	of the limits its tag's angles give) */
+	int kind = desc->kind;
+	bool limited = desc->limited != 0;
+	float limits[6];
+	std::memcpy(limits, desc->limits, sizeof(limits));
+	if (kind == RUKUS_JOINT_LIMITED_HINGE)
+	{
+		kind = RUKUS_JOINT_HINGE;
+		limited = true;
+	}
+	else if (kind == RUKUS_JOINT_RAGDOLL)
+	{
+		float cone = std::max(0.f, desc->limits[2]);
+		kind = RUKUS_JOINT_SWING_TWIST;
+		limits[0] = desc->limits[0];
+		limits[1] = desc->limits[1];
+		limits[2] = -cone;
+		limits[3] = cone;
+		limits[4] = std::max(-cone, std::min(desc->limits[3], desc->limits[4]));
+		limits[5] = std::min(cone, std::max(desc->limits[3], desc->limits[4]));
+	}
 
-	switch (desc->kind)
+	switch (kind)
 	{
 	case RUKUS_JOINT_HINGE:
 	{
@@ -2533,10 +2567,10 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 		hinge->mHingeAxis2 = axis_b;
 		hinge->mNormalAxis1 = normal_a;
 		hinge->mNormalAxis2 = normal_b;
-		if (desc->limited)
+		if (limited)
 		{
-			hinge->mLimitsMin = std::min(desc->limits[0], 0.f);
-			hinge->mLimitsMax = std::max(desc->limits[1], 0.f);
+			hinge->mLimitsMin = std::min(limits[0], 0.f);
+			hinge->mLimitsMax = std::max(limits[1], 0.f);
 		}
 		hinge->mMaxFrictionTorque = desc->friction;
 		made = hinge;
@@ -2560,7 +2594,7 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 		{
 			SixDOFConstraintSettings::EAxis which =
 				(SixDOFConstraintSettings::EAxis)(SixDOFConstraintSettings::RotationX + axis);
-			joint->SetLimitedAxis(which, desc->limits[2 * axis], desc->limits[2 * axis + 1]);
+			joint->SetLimitedAxis(which, limits[2 * axis], limits[2 * axis + 1]);
 			joint->mMaxFriction[which] = desc->friction;
 		}
 		made = joint;
@@ -2625,6 +2659,9 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 	if (!slot.constraint)
 		return -1;
 	slot.kind = desc->kind;
+	std::memcpy(slot.limits, limits, sizeof(limits));
+	slot.limited = limited;
+	slot.friction = desc->friction;
 	slot.body_a = desc->body_a;
 	slot.body_b = desc->body_b;
 	slot.added = true;
@@ -2686,11 +2723,93 @@ float rukus_joint_position(rukus_world const *world, int joint)
 	if (!w || joint < 0 || joint >= (int)w->joints.size() || !w->joints[(size_t)joint].constraint)
 		return 0.f;
 	joint_slot const &slot = w->joints[(size_t)joint];
-	if (slot.kind == RUKUS_JOINT_HINGE)
+	if (slot.kind == RUKUS_JOINT_HINGE || slot.kind == RUKUS_JOINT_LIMITED_HINGE)
 		return static_cast<HingeConstraint const *>(slot.constraint.GetPtr())->GetCurrentAngle();
 	if (slot.kind == RUKUS_JOINT_SLIDER)
 		return static_cast<SliderConstraint const *>(slot.constraint.GetPtr())->GetCurrentPosition();
 	return 0.f;
+}
+
+static joint_slot const *joint_of(world_state const *w, int joint)
+{
+	if (!w || joint < 0 || joint >= (int)w->joints.size() || !w->joints[(size_t)joint].constraint)
+		return nullptr;
+	return &w->joints[(size_t)joint];
+}
+
+int rukus_joint_kind(rukus_world const *world, int joint)
+{
+	joint_slot const *slot = joint_of(state(world), joint);
+
+	return slot ? slot->kind : RUKUS_JOINT_NONE;
+}
+
+void rukus_joint_bodies(rukus_world const *world, int joint, int *body_a, int *body_b)
+{
+	joint_slot const *slot = joint_of(state(world), joint);
+
+	if (body_a)
+		*body_a = slot ? slot->body_a : -1;
+	if (body_b)
+		*body_b = slot ? slot->body_b : -1;
+}
+
+void rukus_joint_pivots(rukus_world *world, int joint, float pivot_a[3], float pivot_b[3])
+{
+	joint_slot const *slot = joint_of(state(world), joint);
+
+	if (!slot)
+	{
+		std::memset(pivot_a, 0, 3 * sizeof(float));
+		std::memset(pivot_b, 0, 3 * sizeof(float));
+		return;
+	}
+	TwoBodyConstraint const *c = slot->constraint.GetPtr();
+	RMat44 on_a = c->GetBody1()->GetCenterOfMassTransform() * c->GetConstraintToBody1Matrix();
+	RMat44 on_b = c->GetBody2()->GetCenterOfMassTransform() * c->GetConstraintToBody2Matrix();
+	store(Vec3(on_a.GetTranslation()), pivot_a);
+	store(Vec3(on_b.GetTranslation()), pivot_b);
+}
+
+void rukus_joint_scale(rukus_world *world, int joint, float limit_scale, float friction_scale)
+{
+	joint_slot const *slot = joint_of(state(world), joint);
+
+	if (!slot)
+		return;
+	auto angle = [&](float a) { return std::max(-JPH_PI, std::min(JPH_PI, a * limit_scale)); };
+	float friction = slot->friction * friction_scale;
+	switch (slot->kind)
+	{
+	case RUKUS_JOINT_HINGE:
+	case RUKUS_JOINT_LIMITED_HINGE:
+	{
+		HingeConstraint *hinge = static_cast<HingeConstraint *>(slot->constraint.GetPtr());
+		if (slot->limited)
+			hinge->SetLimits(std::min(0.f, angle(slot->limits[0])), std::max(0.f, angle(slot->limits[1])));
+		hinge->SetMaxFrictionTorque(friction);
+		break;
+	}
+	case RUKUS_JOINT_SWING_TWIST:
+	case RUKUS_JOINT_RAGDOLL:
+	{
+		SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(slot->constraint.GetPtr());
+		joint->SetRotationLimits(Vec3(angle(slot->limits[0]), angle(slot->limits[2]), angle(slot->limits[4])),
+			Vec3(angle(slot->limits[1]), angle(slot->limits[3]), angle(slot->limits[5])));
+		for (int axis = 0; axis < 3; axis++)
+			joint->SetMaxFriction((SixDOFConstraintSettings::EAxis)(SixDOFConstraintSettings::RotationX + axis), friction);
+		break;
+	}
+	case RUKUS_JOINT_SLIDER:
+		static_cast<SliderConstraint *>(slot->constraint.GetPtr())->SetMaxFrictionForce(friction);
+		break;
+	default:
+		break;
+	}
+	BodyInterface &bodies = state(world)->system.GetBodyInterfaceNoLock();
+	BodyID a = body_id(state(world), slot->body_a);
+	if (!a.IsInvalid())
+		bodies.ActivateBody(a);
 }
 
 }
