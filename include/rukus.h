@@ -211,6 +211,7 @@ enum
 };
 
 struct rukus_contact;
+struct rukus_profile;
 
 /* called during rukus_world_step for each touching pair's contact, new
 (added 1) or kept from the last step (added 0): it may change the pair's
@@ -274,10 +275,125 @@ struct rukus_world_desc
 	bodies', has_material 0) */
 	int (*allow)(void *context, struct rukus_body_info const *a, struct rukus_body_info const *b);
 	void *allow_context;
+	/* (NULL none) the title's rules, applied by the world */
+	struct rukus_profile const *profile;
 };
 
 /* a desc of the defaults: nothing collides */
 void rukus_world_desc_init(struct rukus_world_desc *desc);
+
+/* ---------- title profiles
+
+A profile is one title's way of using the engine: its layers and who
+meets whom, the caps on speed and spin, how two sides' friction and
+restitution combine, when a contact between two very unequal masses is
+evened out, the solver's iterations and the stillness that lets a body
+sleep. A world made from one (rukus_world_desc_from_profile) applies its
+rules itself: before each step the caps on its awake moving bodies; in
+each contact the combination, the vehicle rule and the mass ratio, before
+the world's contact callback (which may still change them). Lengths are
+metres, as everywhere in Rukus; metres_per_unit says how the title's world
+units convert. Every value a title's tags hold is still the game's to pass.
+
+A value of 0 turns its rule off. What a title's page marks "to measure"
+is the engine's own until measured. */
+enum
+{
+	RUKUS_TITLE_HALO2 = 2,
+	RUKUS_TITLE_HALO3 = 3,
+	RUKUS_TITLE_ODST = 4,
+	RUKUS_TITLE_REACH = 5,
+};
+
+/* Halo 2's layers (Docs/BEHAVIOR-H2.md 1.2), and one for phantoms */
+enum
+{
+	RUKUS_H2_DEFAULT = 0,
+	RUKUS_H2_LEVEL = 1,
+	RUKUS_H2_LEVEL_ONLY = 2,
+	RUKUS_H2_CRATE_MEDIUM = 3,
+	RUKUS_H2_CRATE_SMALL = 4,
+	RUKUS_H2_CRATE_HUGE = 5,
+	RUKUS_H2_MACHINE = 6,
+	RUKUS_H2_MACHINE_NO_LEVEL = 7,
+	RUKUS_H2_MACHINE_ANIMATED = 8,
+	/* a living biped, and a ragdoll's parts */
+	RUKUS_H2_BIPED = 9,
+	RUKUS_H2_DEAD = 10,
+	RUKUS_H2_DEAD_AT_REST = 11,
+	RUKUS_H2_VEHICLE = 12,
+	RUKUS_H2_VEHICLE_NO_LEVEL = 14,
+	RUKUS_H2_CREATURE = 15,
+	RUKUS_H2_PHANTOM = 16,
+};
+
+/* Halo 3's groups (Docs/halo3-game-physics.md 4.1), and one for phantoms */
+enum
+{
+	RUKUS_H3_DEFAULT = 0,
+	RUKUS_H3_LEVEL = 1,
+	RUKUS_H3_RELAXED_BIPED = 2,
+	RUKUS_H3_CRATE_MEDIUM = 3,
+	RUKUS_H3_CRATE_SMALL = 4,
+	RUKUS_H3_CRATE_LARGE = 5,
+	RUKUS_H3_WEAPON = 6,
+	RUKUS_H3_EQUIPMENT = 7,
+	RUKUS_H3_DEPLOYABLE = 8,
+	RUKUS_H3_MACHINE = 9,
+	RUKUS_H3_MACHINE_FLAGGED = 10,
+	RUKUS_H3_BIPED = 11,
+	RUKUS_H3_DEAD = 12,
+	RUKUS_H3_JUST_DEAD = 13,
+	RUKUS_H3_RAGDOLL = 14,
+	RUKUS_H3_VEHICLE = 15,
+	RUKUS_H3_VEHICLE_FLAGGED = 16,
+	RUKUS_H3_DEBRIS_LARGE = 17,
+	RUKUS_H3_DEBRIS_SMALL = 18,
+	RUKUS_H3_PROXY = 19,
+	RUKUS_H3_GROUP_20 = 20,
+	RUKUS_H3_CHARACTER = 21,
+	RUKUS_H3_PROJECTILE_VOLUME = 22,
+	RUKUS_H3_GROUP_23 = 23,
+	RUKUS_H3_SCENERY_DYNAMIC = 24,
+	RUKUS_H3_PHANTOM = 25,
+};
+
+struct rukus_profile
+{
+	int title;
+	float metres_per_unit;
+	/* the gravity the game adds to its bodies itself, m/s^2 (the world's
+	own is 0); a tick, seconds */
+	float gravity, tick;
+	/* m/s and radians a second */
+	float top_speed, top_spin;
+	/* the game's margin, m */
+	float tolerance;
+	/* two moving bodies' masses further apart than this: the heavier taken
+	as this many times the lighter in their contact */
+	float mass_ratio;
+	/* a body of biped_layer against one of vehicle_layers moving faster
+	than this at the contact, m/s: no friction and full bounce */
+	float vehicle_throw_speed;
+	int biped_layer;
+	unsigned int vehicle_layers;
+	/* the layer a title's phantoms sit in, and the level's */
+	int phantom_layer, level_layer;
+	/* each side's friction and restitution (the shape's material where it
+	has one, else its body's) combined as the square root of their
+	product: 1 */
+	int combine_square_root;
+	int velocity_steps, position_steps;
+	float sleep_velocity, sleep_time;
+	unsigned int collides[RUKUS_LAYERS];
+	unsigned char broad[RUKUS_LAYERS];
+};
+
+/* the title's profile: 1, in profile; 0 no profile yet (profile left) */
+int rukus_profile_get(int title, struct rukus_profile *profile);
+/* desc made for the profile (desc_init first): its layers, iterations,
+sleep, no gravity, and the profile's rules (copied at rukus_world_create) */
+void rukus_world_desc_from_profile(struct rukus_world_desc *desc, struct rukus_profile const *profile);
 rukus_world *rukus_world_create(struct rukus_world_desc const *desc);
 void rukus_world_destroy(rukus_world *world);
 /* dt seconds on, in collision_steps steps (at least 1) */

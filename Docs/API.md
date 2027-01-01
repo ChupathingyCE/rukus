@@ -127,8 +127,8 @@ value its tags hold.
 
 | Title | Profile |
 |---|---|
-| Halo 2 | `RUKUS_TITLE_HALO2`: BEHAVIOR-H2 §1.2 (layers), §1.5 (caps), §1.6 (mass ratio), §1.8 (friction and restitution, a biped against a moving vehicle) |
-| Halo 3 | `RUKUS_TITLE_HALO3`: halo3-game-physics.md §4 (groups and pairs); the rest Halo 2's until measured |
+| Halo 2 | `RUKUS_TITLE_HALO2`: BEHAVIOR-H2 §1.2 (layers, `RUKUS_H2_*`), §1.5 (caps), §1.6 (mass ratio), §1.8 (friction and restitution, a biped against a moving vehicle); iterations and sleep as Halo 2 mode runs them |
+| Halo 3 | `RUKUS_TITLE_HALO3`: halo3-game-physics.md §4 (groups and pairs, `RUKUS_H3_*`); caps and the friction rule as Halo 2's (§15); the mass and vehicle rules off until known |
 | ODST, Reach | not yet |
 
 ## 9. Tests

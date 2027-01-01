@@ -36,31 +36,27 @@ static int failures = 0;
 		} \
 	} while (0)
 
+/* Halo 2's layers: the level, the props (medium crates), the player */
 enum
 {
-	LAYER_LEVEL = 0,
-	LAYER_MOVING = 1,
+	LAYER_LEVEL = RUKUS_H2_LEVEL,
+	LAYER_MOVING = RUKUS_H2_CRATE_MEDIUM,
+	LAYER_PLAYER = RUKUS_H2_BIPED,
 };
 
-/* the game's rule: both from the two sides, the square root of the product */
-static void on_contact(void *context, struct rukus_contact const *contact, float *friction, float *restitution)
-{
-	(void)context;
-	*friction = sqrtf(contact->a.friction * contact->b.friction);
-	*restitution = sqrtf(contact->a.restitution * contact->b.restitution);
-}
-
+/* a world by Halo 2's profile (its layers; friction and restitution the
+square root of the two sides' product; the caps), with the props falling by
+the world's gravity */
 static rukus_world *world_new(float gravity)
 {
 	struct rukus_world_desc desc;
+	struct rukus_profile profile;
 
+	rukus_profile_get(RUKUS_TITLE_HALO2, &profile);
 	rukus_world_desc_init(&desc);
+	rukus_world_desc_from_profile(&desc, &profile);
 	desc.max_bodies = 64;
 	desc.gravity[2] = -gravity;
-	desc.collides[LAYER_LEVEL] = 1 << LAYER_MOVING;
-	desc.collides[LAYER_MOVING] = (1 << LAYER_LEVEL) | (1 << LAYER_MOVING);
-	desc.broad[LAYER_MOVING] = 1;
-	desc.contact = on_contact;
 	return rukus_world_create(&desc);
 }
 
@@ -118,7 +114,7 @@ static float pill_rise(float slope, float depth, float fall_speed)
 	rukus_body_desc_init(&desc);
 	desc.shape = standing;
 	desc.motion = RUKUS_DYNAMIC;
-	desc.layer = LAYER_MOVING;
+	desc.layer = LAYER_PLAYER;
 	desc.flags = RUKUS_BODY_START_ACTIVE | RUKUS_BODY_NEVER_SLEEP;
 	desc.friction = 0.f;
 	desc.restitution = 0.f;
