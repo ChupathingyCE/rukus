@@ -49,7 +49,7 @@ otherwise, and a title's profile carries the measured numbers.
 | To know when a body wakes or sleeps | the `activation` listener |
 | To say no to sleep (a vehicle with input, a biped in the air) | `rukus_body_set_sleep_allowed` |
 | A physics model's deactivation scale (Midship's platform: 0.05) | `rukus_body_desc.sleep_scale`: the stillness a body must reach to sleep, times the world's |
-| Groups of touching bodies (cull a pile over 24; wake a pile) | after each step, `rukus_body_group`, `rukus_world_group_count`, `rukus_world_group_bodies`, `rukus_world_wake_group` |
+| Groups of touching bodies (cull a pile over 24) | after each step, `rukus_body_group`, `rukus_world_group_count`, `rukus_world_group_bodies`; waking one body of a sleeping pile wakes what it touches |
 
 ## 3. Contacts
 
