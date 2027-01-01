@@ -29,6 +29,7 @@ SPDX-License-Identifier: MIT
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -37,6 +38,7 @@ SPDX-License-Identifier: MIT
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/Body/BodyLockInterface.h>
+#include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
 #include <Jolt/Skeleton/Skeleton.h>
 
@@ -182,7 +184,7 @@ public:
 class object_vs_object final : public ObjectLayerPairFilter
 {
 public:
-	unsigned short collides[RUKUS_LAYERS];
+	unsigned int collides[RUKUS_LAYERS];
 
 	bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override
 	{
@@ -207,6 +209,7 @@ public:
 	}
 
 	void OnContactRemoved(const SubShapeIDPair &pair) override;
+	ValidateResult OnContactValidate(const Body &a, const Body &b, RVec3Arg base, const CollideShapeResult &result) override;
 
 private:
 	void report(const Body &a, const Body &b, const ContactManifold &manifold, ContactSettings &settings, bool added);
@@ -273,14 +276,46 @@ struct pair_state
 /* a listener's news, held until the step is over */
 struct news
 {
-	enum { ADDED, REMOVED } kind;
+	enum { ADDED, REMOVED, AWAKE, ASLEEP } kind;
 	struct rukus_contact contact;
 	int body_a, body_b;
+	/* (AWAKE, ASLEEP: the body, its number found when told) */
+	BodyID id;
+	unsigned int user;
 };
 
-/* the pairs of bodies a joint keeps from meeting: every joined body outside
-a rig is in group 0 with its own number as its sub group */
-class joined_pairs final : public GroupFilter
+/* bodies waking and sleeping: held as news (the engine's bodies are locked
+as it tells) */
+class activations final : public BodyActivationListener
+{
+public:
+	world_state *world = nullptr;
+
+	void OnBodyActivated(const BodyID &id, uint64 user) override { note(id, user, true); }
+	void OnBodyDeactivated(const BodyID &id, uint64 user) override { note(id, user, false); }
+
+private:
+	void note(const BodyID &id, uint64 user, bool awake);
+};
+
+/* a body whose sleep is its own: sleep_scale not 1 */
+struct sleep_watch
+{
+	int body;
+	float scale;
+	/* (over 1: how long it has been still enough) */
+	float still;
+};
+
+/* who of two bodies may meet, past their layers: every body is in it.
+A body outside a rig: its group its system group (0 none), its sub group
+its number. A rig's part: its group RIG_GROUP and the rig's slot, its sub
+group its part. Two of one nonzero system group never meet; two parts of
+one rig meet by the rig's table; two bodies a joint holds apart never
+meet. */
+const CollisionGroup::GroupID RIG_GROUP = 0x80000000u;
+
+class world_filter final : public GroupFilter
 {
 public:
 	static uint64 key(uint32 a, uint32 b)
@@ -288,10 +323,34 @@ public:
 		return a < b ? ((uint64)a << 32) | b : ((uint64)b << 32) | a;
 	}
 
+	unsigned int system_of(const CollisionGroup &group) const
+	{
+		CollisionGroup::GroupID id = group.GetGroupID();
+
+		if (!(id & RIG_GROUP))
+			return id;
+		uint32 slot = id & ~RIG_GROUP;
+		return slot < rigs.size() ? rigs[slot].system_group : 0;
+	}
+
 	virtual bool CanCollide(const CollisionGroup &a, const CollisionGroup &b) const override
 	{
-		uint64 pair = key(a.GetSubGroupID(), b.GetSubGroupID());
+		unsigned int system_a = system_of(a), system_b = system_of(b);
 
+		if (system_a != 0 && system_a == system_b)
+			return false;
+		bool rig_a = (a.GetGroupID() & RIG_GROUP) != 0, rig_b = (b.GetGroupID() & RIG_GROUP) != 0;
+		if (rig_a && rig_b)
+		{
+			if (a.GetGroupID() != b.GetGroupID())
+				return true;
+			uint32 slot = a.GetGroupID() & ~RIG_GROUP;
+			GroupFilterTable const *table = slot < rigs.size() ? rigs[slot].table.GetPtr() : nullptr;
+			return !table || table->IsCollisionEnabled(a.GetSubGroupID(), b.GetSubGroupID());
+		}
+		if (rig_a || rig_b || pairs.empty())
+			return true;
+		uint64 pair = key(a.GetSubGroupID(), b.GetSubGroupID());
 		for (uint64 held : pairs)
 		{
 			if (held == pair)
@@ -300,7 +359,13 @@ public:
 		return true;
 	}
 
+	struct rig
+	{
+		RefConst<GroupFilterTable> table;
+		unsigned int system_group = 0;
+	};
 	Array<uint64> pairs;
+	Array<rig> rigs;
 };
 
 struct joint_slot
@@ -319,7 +384,6 @@ struct world_state
 	contacts contact_listener;
 	Array<Ref<Ragdoll>> rigs;
 	Array<Array<int>> rig_bodies;
-	unsigned int rig_groups = 0;
 	layer_interface layer_map;
 	object_vs_broad broad_filter;
 	object_vs_object pair_filter;
@@ -328,7 +392,7 @@ struct world_state
 	JobSystemSingleThreaded jobs { cMaxPhysicsJobs };
 	Array<body_slot> bodies;
 	Array<joint_slot> joints;
-	Ref<joined_pairs> joined = new joined_pairs;
+	Ref<world_filter> filter = new world_filter;
 	rukus_contact_callback callback = nullptr;
 	void *callback_context = nullptr;
 	/* (each body's number by its Jolt index) */
@@ -339,6 +403,17 @@ struct world_state
 	/* the pairs of bodies touching, with a body keeping its contacts */
 	UnorderedMap<uint64, pair_state> pairs;
 	Array<news> held;
+	activations activation_listener;
+	Array<sleep_watch> watched;
+	float sleep_velocity = 0.f, sleep_time = 0.f;
+	int (*allow)(void *context, struct rukus_body_info const *a, struct rukus_body_info const *b) = nullptr;
+	void *allow_context = nullptr;
+	/* the last step's groups: each body's (-1 none), and each group's
+	bodies (group_bodies from group_first[g] to group_first[g + 1]) */
+	Array<int> group_of;
+	Array<int> group_first, group_bodies;
+	/* (the step's links between awake moving bodies) */
+	Array<std::pair<int, int>> links;
 };
 
 inline world_state *state(rukus_world *world) { return (world_state *)world; }
@@ -406,13 +481,35 @@ void tell(world_state *w, news const &item)
 		w->held.push_back(item);
 		return;
 	}
-	if (item.kind == news::ADDED)
+	switch (item.kind)
 	{
+	case news::ADDED:
 		if (w->listener.contact_added)
 			w->listener.contact_added(w->listener.context, &item.contact);
+		break;
+	case news::REMOVED:
+		if (w->listener.contact_removed)
+			w->listener.contact_removed(w->listener.context, item.body_a, item.body_b);
+		break;
+	default:
+	{
+		int body = number_of(w, item.id);
+		if (body >= 0 && w->listener.activation)
+			w->listener.activation(w->listener.context, body, item.user, item.kind == news::AWAKE ? 1 : 0);
+		break;
 	}
-	else if (w->listener.contact_removed)
-		w->listener.contact_removed(w->listener.context, item.body_a, item.body_b);
+	}
+}
+
+void activations::note(const BodyID &id, uint64 user, bool awake)
+{
+	if (!world)
+		return;
+	news item {};
+	item.kind = awake ? news::AWAKE : news::ASLEEP;
+	item.id = id;
+	item.user = (unsigned int)(user & 0xffffffffull);
+	world->held.push_back(item);
 }
 
 /* a body going out of the world: its pairs told apart, its kept contacts
@@ -489,6 +586,9 @@ void contacts::report(const Body &a, const Body &b, const ContactManifold &manif
 	if (!world)
 		return;
 	int number_a = number_of(world, a.GetID()), number_b = number_of(world, b.GetID());
+	/* (the step's links, for its groups) */
+	if (number_a >= 0 && number_b >= 0 && a.IsDynamic() && b.IsDynamic())
+		world->links.push_back(std::make_pair(number_a, number_b));
 	bool keep_a = number_a >= 0 && world->bodies[(size_t)number_a].keep_contacts;
 	bool keep_b = number_b >= 0 && world->bodies[(size_t)number_b].keep_contacts;
 	if (!world->callback && !keep_a && !keep_b)
@@ -552,6 +652,149 @@ void contacts::report(const Body &a, const Body &b, const ContactManifold &manif
 		item.contact.friction = settings.mCombinedFriction;
 		item.contact.restitution = settings.mCombinedRestitution;
 		world->kept.push_back(item);
+	}
+}
+
+ValidateResult contacts::OnContactValidate(const Body &a, const Body &b, RVec3Arg,
+	const CollideShapeResult &result)
+{
+	if (!world || !world->allow)
+		return ValidateResult::AcceptContact;
+	struct rukus_body_info info_a, info_b;
+
+	body_info(world, a, result.mSubShapeID1, info_a);
+	body_info(world, b, result.mSubShapeID2, info_b);
+	info_a.has_material = info_b.has_material = 0;
+	return world->allow(world->allow_context, &info_a, &info_b) ? ValidateResult::AcceptContact :
+		ValidateResult::RejectContact;
+}
+
+/* after a step: the watched bodies' own sleep. Over 1, one still enough
+for the world's sleep_time is put to sleep; under 1, one not still enough
+has its engine's count started again, so it stays awake. */
+void sleep_settle(world_state *w, float dt)
+{
+	BodyLockInterfaceNoLock const &locks = w->system.GetBodyLockInterfaceNoLock();
+	Array<BodyID> to_sleep;
+
+	for (sleep_watch &watch : w->watched)
+	{
+		BodyID id = body_id(w, watch.body);
+		BodyLockWrite lock(locks, id);
+		if (!lock.Succeeded())
+			continue;
+		Body &body = lock.GetBody();
+		if (!body.IsActive() || !body.IsDynamic() || !body.GetAllowSleeping())
+		{
+			watch.still = 0.f;
+			continue;
+		}
+		/* (its fastest point, about: the spin at its bounds' corner) */
+		float reach = body.GetShape()->GetLocalBounds().GetExtent().Length();
+		float speed = body.GetLinearVelocity().Length() + body.GetAngularVelocity().Length() * reach;
+		float limit = w->sleep_velocity * watch.scale;
+		if (watch.scale < 1.f)
+		{
+			if (speed > limit)
+				body.ResetSleepTimer();
+			continue;
+		}
+		if (speed < limit)
+		{
+			watch.still += dt;
+			if (watch.still >= w->sleep_time)
+			{
+				to_sleep.push_back(id);
+				watch.still = 0.f;
+			}
+		}
+		else
+			watch.still = 0.f;
+	}
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	for (BodyID id : to_sleep)
+		bodies.DeactivateBody(id);
+}
+
+/* after a step: the groups of awake moving bodies, by the step's contacts,
+the joints and the rigs */
+void groups_settle(world_state *w)
+{
+	for (size_t index = 0; index < w->group_bodies.size(); index++)
+		w->group_of[(size_t)w->group_bodies[index]] = -1;
+	w->group_first.clear();
+	w->group_bodies.clear();
+	if (w->group_of.size() < w->bodies.size())
+		w->group_of.resize(w->bodies.size(), -1);
+	BodyIDVector active;
+	w->system.GetActiveBodies(EBodyType::RigidBody, active);
+	/* (a union of sets over the awake moving bodies' numbers; group_of holds
+	each one's parent meanwhile, -2 - parent) */
+	Array<int> awake;
+	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	for (BodyID id : active)
+	{
+		int number = number_of(w, id);
+		if (number < 0 || bodies.GetMotionType(id) != EMotionType::Dynamic)
+			continue;
+		awake.push_back(number);
+		w->group_of[(size_t)number] = -2 - number;
+	}
+	auto root = [&](int x)
+	{
+		while (-2 - w->group_of[(size_t)x] != x)
+		{
+			int parent = -2 - w->group_of[(size_t)x];
+			w->group_of[(size_t)x] = w->group_of[(size_t)parent];
+			x = parent;
+		}
+		return x;
+	};
+	auto join = [&](int a, int b)
+	{
+		if (a < 0 || b < 0 || w->group_of[(size_t)a] > -2 || w->group_of[(size_t)b] > -2)
+			return;
+		int ra = root(a), rb = root(b);
+		if (ra != rb)
+			w->group_of[(size_t)std::max(ra, rb)] = -2 - std::min(ra, rb);
+	};
+	for (std::pair<int, int> const &link : w->links)
+		join(link.first, link.second);
+	for (joint_slot const &joint : w->joints)
+	{
+		if (joint.constraint && joint.added && joint.constraint->GetEnabled() && joint.body_b >= 0)
+			join(joint.body_a, joint.body_b);
+	}
+	for (Array<int> const &rig : w->rig_bodies)
+	{
+		for (size_t part = 1; part < rig.size(); part++)
+			join(rig[0], rig[part]);
+	}
+	w->links.clear();
+	/* (each root's group numbered by the order its bodies come in) */
+	Array<int> roots((size_t)awake.size());
+	for (size_t index = 0; index < awake.size(); index++)
+		roots[index] = root(awake[index]);
+	Array<int> order((size_t)awake.size());
+	for (size_t index = 0; index < awake.size(); index++)
+		order[index] = (int)index;
+	std::sort(order.begin(), order.end(), [&](int x, int y)
+		{ return roots[(size_t)x] < roots[(size_t)y] || (roots[(size_t)x] == roots[(size_t)y] && awake[(size_t)x] < awake[(size_t)y]); });
+	int last_root = -1;
+	for (int index : order)
+	{
+		if (roots[(size_t)index] != last_root)
+		{
+			w->group_first.push_back((int)w->group_bodies.size());
+			last_root = roots[(size_t)index];
+		}
+		w->group_bodies.push_back(awake[(size_t)index]);
+	}
+	w->group_first.push_back((int)w->group_bodies.size());
+	for (size_t group = 0; group + 1 < w->group_first.size(); group++)
+	{
+		for (int at = w->group_first[group]; at < w->group_first[group + 1]; at++)
+			w->group_of[(size_t)w->group_bodies[(size_t)at]] = (int)group;
 	}
 }
 
@@ -637,8 +880,8 @@ void joint_drop(world_state *w, int joint)
 		w->system.RemoveConstraint(slot.constraint);
 	if (slot.apart)
 	{
-		uint64 pair = joined_pairs::key((uint32)slot.body_a, (uint32)slot.body_b);
-		Array<uint64> &pairs = w->joined->pairs;
+		uint64 pair = world_filter::key((uint32)slot.body_a, (uint32)slot.body_b);
+		Array<uint64> &pairs = w->filter->pairs;
 
 		for (size_t index = 0; index < pairs.size(); index++)
 		{
@@ -1013,17 +1256,21 @@ rukus_world *rukus_world_create(struct rukus_world_desc const *desc)
 		for (int other = 0; other < RUKUS_LAYERS; other++)
 		{
 			if ((desc->collides[layer] >> other) & 1)
-				w->broad_filter.meets[layer] |= (unsigned char)(1 << w->layer_map.broad[other]);
+				w->broad_filter.meets[layer] |= (unsigned char)(1u << w->layer_map.broad[other]);
 		}
 	}
 	w->callback = desc->contact;
 	w->callback_context = desc->contact_context;
+	w->allow = desc->allow;
+	w->allow_context = desc->allow_context;
 	w->contact_listener.world = w;
+	w->activation_listener.world = w;
 	w->system.Init((uint)desc->max_bodies, 0, desc->max_body_pairs > 0 ? (uint)desc->max_body_pairs : 4096,
 		desc->max_contact_constraints > 0 ? (uint)desc->max_contact_constraints : 1024, w->layer_map, w->broad_filter,
 		w->pair_filter);
 	w->system.SetGravity(vec(desc->gravity));
 	w->system.SetContactListener(&w->contact_listener);
+	w->system.SetBodyActivationListener(&w->activation_listener);
 	{
 		PhysicsSettings settings = w->system.GetPhysicsSettings();
 
@@ -1036,6 +1283,8 @@ rukus_world *rukus_world_create(struct rukus_world_desc const *desc)
 		if (desc->sleep_time > 0.f)
 			settings.mTimeBeforeSleep = desc->sleep_time;
 		w->system.SetPhysicsSettings(settings);
+		w->sleep_velocity = settings.mPointVelocitySleepThreshold;
+		w->sleep_time = settings.mTimeBeforeSleep;
 	}
 	return (rukus_world *)w;
 }
@@ -1076,6 +1325,8 @@ void rukus_world_step(rukus_world *world, float dt, int collision_steps)
 	w->stepping = true;
 	w->system.Update(dt, collision_steps > 0 ? collision_steps : 1, &w->temporary, &w->jobs);
 	pairs_settle(w);
+	sleep_settle(w, dt);
+	groups_settle(w);
 	w->stepping = false;
 	/* (the news told: a listener may change the world, and so add news of
 	its own, told at once) */
@@ -1083,6 +1334,26 @@ void rukus_world_step(rukus_world *world, float dt, int collision_steps)
 	std::swap(held, w->held);
 	for (news const &item : held)
 		tell(w, item);
+}
+
+void rukus_world_set_collides(rukus_world *world, int layer, unsigned int collides)
+{
+	world_state *w = state(world);
+
+	if (!w || layer < 0 || layer >= RUKUS_LAYERS)
+		return;
+	w->pair_filter.collides[layer] = collides;
+	/* (the broad phase's masks made again: a layer meeting this one, or this
+	one meeting others) */
+	for (int one = 0; one < RUKUS_LAYERS; one++)
+	{
+		w->broad_filter.meets[one] = 0;
+		for (int other = 0; other < RUKUS_LAYERS; other++)
+		{
+			if ((w->pair_filter.collides[one] >> other) & 1)
+				w->broad_filter.meets[one] |= (unsigned char)(1u << w->layer_map.broad[other]);
+		}
+	}
 }
 
 void rukus_world_set_listener(rukus_world *world, struct rukus_listener const *listener)
@@ -1175,6 +1446,8 @@ int rukus_body_create(rukus_world *world, struct rukus_body_desc const *desc)
 	if (desc->position_steps > 0)
 		body.mNumPositionStepsOverride = (uint)desc->position_steps;
 	body.mUserData = (uint64)desc->user | ((desc->flags & RUKUS_BODY_SHAPE_MATERIALS) ? SHAPE_MATERIALS : 0);
+	/* (its number: the next kept) */
+	body.mCollisionGroup = CollisionGroup(w->filter, desc->system_group, (CollisionGroup::SubGroupID)w->bodies.size());
 	switch (desc->mass_mode)
 	{
 	case RUKUS_MASS_GIVEN:
@@ -1206,7 +1479,10 @@ int rukus_body_create(rukus_world *world, struct rukus_body_desc const *desc)
 		log_line("no body (%d of at most %d)", (int)w->system.GetNumBodies(), (int)w->system.GetMaxBodies());
 		return -1;
 	}
-	return keep(w, id, add, false, (desc->flags & RUKUS_BODY_KEEP_CONTACTS) != 0);
+	int number = keep(w, id, add, false, (desc->flags & RUKUS_BODY_KEEP_CONTACTS) != 0);
+	if (desc->sleep_scale > 0.f && desc->sleep_scale != 1.f && motion == EMotionType::Dynamic)
+		w->watched.push_back(sleep_watch { number, desc->sleep_scale, 0.f });
+	return number;
 }
 
 void rukus_body_destroy(rukus_world *world, int body)
@@ -1218,6 +1494,15 @@ void rukus_body_destroy(rukus_world *world, int body)
 		return;
 	joints_drop_of_body(w, body);
 	tell_body_removed(w, body, id);
+	for (size_t index = 0; index < w->watched.size(); index++)
+	{
+		if (w->watched[index].body == body)
+		{
+			w->watched[index] = w->watched.back();
+			w->watched.pop_back();
+			break;
+		}
+	}
 	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
 	if (w->bodies[(size_t)body].added)
 		bodies.RemoveBody(id);
@@ -1429,6 +1714,97 @@ void rukus_body_drive(rukus_world *world, int body, float const position[3], flo
 	bodies.ActivateBody(id);
 }
 
+void rukus_body_set_layer(rukus_world *world, int body, int layer)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (!id.IsInvalid() && layer >= 0 && layer < RUKUS_LAYERS)
+		w->system.GetBodyInterfaceNoLock().SetObjectLayer(id, (ObjectLayer)layer);
+}
+
+int rukus_body_layer(rukus_world *world, int body)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	return id.IsInvalid() ? -1 : (int)w->system.GetBodyInterfaceNoLock().GetObjectLayer(id);
+}
+
+void rukus_body_set_system_group(rukus_world *world, int body, unsigned int system_group)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid() || w->bodies[(size_t)body].rig)
+		return;
+	w->system.GetBodyInterfaceNoLock().SetCollisionGroup(id,
+		CollisionGroup(w->filter, system_group & ~RIG_GROUP, (CollisionGroup::SubGroupID)body));
+}
+
+void rukus_body_set_sleep_allowed(rukus_world *world, int body, int allowed)
+{
+	world_state *w = state(world);
+	BodyID id = body_id(w, body);
+
+	if (id.IsInvalid())
+		return;
+	BodyLockWrite lock(w->system.GetBodyLockInterfaceNoLock(), id);
+	if (lock.Succeeded())
+		lock.GetBody().SetAllowSleeping(allowed != 0);
+}
+
+void rukus_body_set_sleep_scale(rukus_world *world, int body, float scale)
+{
+	world_state *w = state(world);
+
+	if (body_id(w, body).IsInvalid())
+		return;
+	for (size_t index = 0; index < w->watched.size(); index++)
+	{
+		if (w->watched[index].body != body)
+			continue;
+		if (scale > 0.f && scale != 1.f)
+			w->watched[index].scale = scale;
+		else
+		{
+			w->watched[index] = w->watched.back();
+			w->watched.pop_back();
+		}
+		return;
+	}
+	if (scale > 0.f && scale != 1.f)
+		w->watched.push_back(sleep_watch { body, scale, 0.f });
+}
+
+int rukus_body_group(rukus_world *world, int body)
+{
+	world_state *w = state(world);
+
+	if (!w || body < 0 || body >= (int)w->group_of.size())
+		return -1;
+	return w->group_of[(size_t)body];
+}
+
+int rukus_world_group_count(rukus_world *world)
+{
+	world_state *w = state(world);
+
+	return w && !w->group_first.empty() ? (int)w->group_first.size() - 1 : 0;
+}
+
+int rukus_world_group_bodies(rukus_world *world, int group, int *bodies, int most)
+{
+	world_state *w = state(world);
+
+	if (!w || group < 0 || group + 1 >= (int)w->group_first.size())
+		return 0;
+	int first = w->group_first[(size_t)group], count = w->group_first[(size_t)group + 1] - first;
+	for (int index = 0; index < count && index < most && bodies; index++)
+		bodies[index] = w->group_bodies[(size_t)(first + index)];
+	return count;
+}
+
 int rukus_body_contacts(rukus_world *world, int body, struct rukus_body_contact *contacts, int most)
 {
 	world_state *w = state(world);
@@ -1584,11 +1960,29 @@ int rukus_rig_create(rukus_world *world, struct rukus_rig_desc const *desc)
 	}
 	settings->CalculateBodyIndexToConstraintIndex();
 	settings->CalculateConstraintIndexToBodyIdxPair();
-	Ref<Ragdoll> ragdoll = settings->CreateRagdoll(++w->rig_groups, 0, &w->system);
+	size_t slot = 0;
+	while (slot < w->rigs.size() && w->rigs[slot])
+		slot++;
+	Ref<Ragdoll> ragdoll = settings->CreateRagdoll(0, 0, &w->system);
 	if (!ragdoll)
 		return -1;
-	ragdoll->AddToPhysicsSystem(EActivation::Activate);
+	if (slot == w->rigs.size())
+	{
+		w->rigs.push_back(nullptr);
+		w->rig_bodies.emplace_back();
+	}
+	/* (the parts in the world's filter, under the rig's slot, by the table
+	of which parts meet) */
+	if (w->filter->rigs.size() <= slot)
+		w->filter->rigs.resize(slot + 1);
+	w->filter->rigs[slot].table =
+		static_cast<GroupFilterTable const *>(settings->mParts[0].mCollisionGroup.GetGroupFilter());
+	w->filter->rigs[slot].system_group = desc->system_group;
 	BodyInterface &bodies = w->system.GetBodyInterfaceNoLock();
+	for (int part = 0; part < count; part++)
+		bodies.SetCollisionGroup(ragdoll->GetBodyID(part),
+			CollisionGroup(w->filter, RIG_GROUP | (CollisionGroup::GroupID)slot, (CollisionGroup::SubGroupID)part));
+	ragdoll->AddToPhysicsSystem(EActivation::Activate);
 	Array<int> numbers;
 	for (int part = 0; part < count; part++)
 	{
@@ -1596,18 +1990,9 @@ int rukus_rig_create(rukus_world *world, struct rukus_rig_desc const *desc)
 		bodies.SetLinearAndAngularVelocity(id, vec(in[part].velocity), vec(in[part].angular_velocity));
 		numbers.push_back(keep(w, id, true, true, (in[part].flags & RUKUS_BODY_KEEP_CONTACTS) != 0));
 	}
-	for (size_t slot = 0; slot < w->rigs.size(); slot++)
-	{
-		if (!w->rigs[slot])
-		{
-			w->rigs[slot] = ragdoll;
-			w->rig_bodies[slot] = std::move(numbers);
-			return (int)slot;
-		}
-	}
-	w->rigs.push_back(ragdoll);
-	w->rig_bodies.push_back(std::move(numbers));
-	return (int)w->rigs.size() - 1;
+	w->rigs[slot] = ragdoll;
+	w->rig_bodies[slot] = std::move(numbers);
+	return (int)slot;
 }
 
 void rukus_rig_destroy(rukus_world *world, int rig)
@@ -1630,6 +2015,7 @@ void rukus_rig_destroy(rukus_world *world, int rig)
 	}
 	w->rig_bodies[(size_t)rig].clear();
 	w->rigs[(size_t)rig] = nullptr;
+	w->filter->rigs[(size_t)rig] = world_filter::rig();
 }
 
 int rukus_rig_part_count(rukus_world const *world, int rig)
@@ -1828,13 +2214,10 @@ int rukus_joint_create(rukus_world *world, struct rukus_joint_desc const *desc)
 	slot.body_a = desc->body_a;
 	slot.body_b = desc->body_b;
 	slot.added = true;
-	/* (the two kept apart: outside a rig, each in the joined group under its
-	own number; a rig's part keeps its rig's group and meets as it did) */
+	/* (the two kept apart, outside a rig; a rig's part meets as it did) */
 	if (!desc->collide && desc->body_b >= 0 && !w->bodies[(size_t)desc->body_a].rig && !w->bodies[(size_t)desc->body_b].rig)
 	{
-		a->SetCollisionGroup(CollisionGroup(w->joined, 0, (CollisionGroup::SubGroupID)desc->body_a));
-		b->SetCollisionGroup(CollisionGroup(w->joined, 0, (CollisionGroup::SubGroupID)desc->body_b));
-		w->joined->pairs.push_back(joined_pairs::key((uint32)desc->body_a, (uint32)desc->body_b));
+		w->filter->pairs.push_back(world_filter::key((uint32)desc->body_a, (uint32)desc->body_b));
 		slot.apart = true;
 	}
 	w->system.AddConstraint(slot.constraint);

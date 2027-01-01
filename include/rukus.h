@@ -153,10 +153,16 @@ unsigned int rukus_shape_key(rukus_shape const *shape);
 A world's bodies sit in object layers (0..RUKUS_LAYERS-1). Two bodies can
 meet only when each layer's collides mask has the other's bit. A layer's
 broad value groups it for the broad phase: 0 for what never moves, 1 for
-the rest. */
+the rest.
+
+Past their layers, two bodies of the same nonzero system group
+(rukus_body_desc.system_group) never meet: an object's own bodies, or all
+of a title's dead bodies. And a world's allow callback, when it has one, is
+asked of each pair of parts about to touch: 0 and they do not (a surface
+switched off, a volume's rule). */
 enum
 {
-	RUKUS_LAYERS = 16,
+	RUKUS_LAYERS = 32,
 };
 
 struct rukus_contact;
@@ -206,7 +212,7 @@ struct rukus_world_desc
 	/* (0: 4096 and 1024) */
 	int max_body_pairs, max_contact_constraints;
 	float gravity[3];
-	unsigned short collides[RUKUS_LAYERS];
+	unsigned int collides[RUKUS_LAYERS];
 	unsigned char broad[RUKUS_LAYERS];
 	/* the solver's iterations (0: the engine's 10 and 2) */
 	int velocity_steps, position_steps;
@@ -218,6 +224,11 @@ struct rukus_world_desc
 	unsigned int temporary_bytes;
 	rukus_contact_callback contact;
 	void *contact_context;
+	/* (NULL: all allowed) each pair of parts about to touch, each step they
+	do: nonzero to let them (a's and b's friction and restitution are the
+	bodies', has_material 0) */
+	int (*allow)(void *context, struct rukus_body_info const *a, struct rukus_body_info const *b);
+	void *allow_context;
 };
 
 /* a desc of the defaults: nothing collides */
@@ -228,6 +239,9 @@ void rukus_world_destroy(rukus_world *world);
 void rukus_world_step(rukus_world *world, float dt, int collision_steps);
 /* after the static bodies and the first others are in */
 void rukus_world_optimize(rukus_world *world);
+/* a layer's collides mask changed (give the other layers' bits to match);
+pairs touching that no longer may come apart in the next step */
+void rukus_world_set_collides(rukus_world *world, int layer, unsigned int collides);
 int rukus_world_body_count(rukus_world const *world);
 int rukus_world_max_bodies(rukus_world const *world);
 int rukus_world_active_bodies(rukus_world const *world);
@@ -291,6 +305,11 @@ struct rukus_body_desc
 	/* the solver's iterations for this body (0: the world's) */
 	int velocity_steps, position_steps;
 	unsigned int user;
+	/* (0 none) never meets a body of the same system group */
+	unsigned int system_group;
+	/* (0: 1) the stillness the body must keep to sleep, times the world's
+	sleep_velocity: under 1 harder to let sleep, over 1 easier */
+	float sleep_scale;
 };
 
 /* a desc of the engine's defaults (friction 0.2, damping 0.05, gravity 1,
@@ -319,11 +338,34 @@ void rukus_body_add_velocity(rukus_world *world, int body, float const linear[3]
 void rukus_body_add_impulse(rukus_world *world, int body, float const impulse[3], float const point[3]);
 /* an angular impulse (kg m^2 / s) */
 void rukus_body_add_angular_impulse(rukus_world *world, int body, float const impulse[3]);
+/* the body moved to another layer, or system group (0 none) */
+void rukus_body_set_layer(rukus_world *world, int body, int layer);
+int rukus_body_layer(rukus_world *world, int body);
+void rukus_body_set_system_group(rukus_world *world, int body, unsigned int system_group);
 /* a dynamic body's mass; 0 any other */
 float rukus_body_mass(rukus_world *world, int body);
 void rukus_body_activate(rukus_world *world, int body);
 void rukus_body_deactivate(rukus_world *world, int body);
 int rukus_body_active(rukus_world *world, int body);
+
+/* ---------- sleep
+
+A moving body sleeps when its points have moved slower than the world's
+sleep_velocity (times its sleep_scale) for sleep_time, and wakes when
+something touches it, pushes it or moves it. The game may say no: */
+/* 0: the body never sleeps until allowed again (woken if asleep: no) */
+void rukus_body_set_sleep_allowed(rukus_world *world, int body, int allowed);
+void rukus_body_set_sleep_scale(rukus_world *world, int body, float scale);
+
+/* Groups: after each step, the awake moving bodies that touch each other
+(or are joined, or are one rig) are in one group. A body asleep, fixed or
+keyframed is in none. A group is numbered 0..rukus_world_group_count-1,
+until the next step. */
+/* the body's group, -1 none */
+int rukus_body_group(rukus_world *world, int body);
+int rukus_world_group_count(rukus_world *world);
+/* the group's bodies into bodies, at most most: how many it has */
+int rukus_world_group_bodies(rukus_world *world, int group, int *bodies, int most);
 /* a body pulled toward position and rotation: its velocity and spin turned
 weight of the way (0..1) toward those that bring it there in dt, woken */
 void rukus_body_drive(rukus_world *world, int body, float const position[3], float const rotation[4], float dt,
@@ -367,13 +409,16 @@ order things happened; a listener may change the world. NULL: not told.
 - contact_removed: the same two stopped touching (their last pair of parts
   apart, or one of them destroyed or taken out of the world).
 - body_removed: a body destroyed (rukus_body_destroy, a rig's with the
-  rig), told at once, not after the step. */
+  rig), told at once, not after the step.
+- activation: a moving body woke (awake 1) or went to sleep (0); one woken
+  or put to sleep between steps is told after the next step. */
 struct rukus_listener
 {
 	void *context;
 	void (*contact_added)(void *context, struct rukus_contact const *contact);
 	void (*contact_removed)(void *context, int body_a, int body_b);
 	void (*body_removed)(void *context, int body, unsigned int user);
+	void (*activation)(void *context, int body, unsigned int user, int awake);
 };
 
 /* (NULL: none) the listener copied */
@@ -428,6 +473,8 @@ struct rukus_rig_desc
 	/* parts this many joints apart or fewer never meet (0: only those joined,
 	and those overlapping at the start, as always) */
 	int no_collision_joints;
+	/* (0 none) the parts never meet a body of the same system group */
+	unsigned int system_group;
 };
 
 int rukus_rig_create(rukus_world *world, struct rukus_rig_desc const *desc);
